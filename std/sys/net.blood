@@ -91,8 +91,8 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// returns successfully without a syscall or validating `fd`.
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
     /// One write of `tx[from..]`: how many bytes the socket took, fewer when its send buffer
-    /// filled (`send` writes all of `bytes`). `from > tx.len()` fails `Invalid`; `from == tx.len()`
-    /// returns `0` without a syscall or validating `fd`.
+    /// filled (`send` writes all of `bytes`). Both `from > tx.len()` and `from == tx.len()`
+    /// skip the syscall and `fd` validation: the former fails `.Invalid`, and the latter returns `0`.
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError };
     /// One scatter-gather write of `a` then `b` in a single syscall (`writev`/`sendmsg`), returning
     /// how many bytes the socket took, fewer when its send buffer filled. Empty slices are skipped;

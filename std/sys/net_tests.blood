@@ -85,7 +85,10 @@ test "Net.Live accept_nonblocking and reuse_port listen bind and serve non-block
 priv fn net_send_edge_count(result: Result<u64, std.sys.IoError>) -> str {
     match result {
         .Ok(n) => "sent:$n",
-        .Err(e) => "error:${e.kind.message()}",
+        .Err(e) => {
+            assert e.kind == .Invalid
+            "error:${e.kind.message()}"
+        },
     }
 }
 
@@ -116,12 +119,14 @@ priv fn net_send_edge_probe() -> Vec<str> needs { std.sys.Net } fails { std.sys.
 
     std.sys.Net.shutdown_write(client)?
     out.push(net_send_edge_unit(try std.sys.Net.send(client, b"")))
+    out.push(net_send_edge_count(try std.sys.Net.send_from(client, tx, 4)))
     out.push(net_send_edge_count(try std.sys.Net.send_from(client, tx, tx.len())))
     out.push(net_send_edge_count(try std.sys.Net.send_vectored2(client, b"", b"")))
 
-    let invalid: std.os.Fd = std.os.from_raw(-1)
-    defer std.sys.Net.close_quiet(move invalid)
+    let invalid: std.os.Fd = std.os.from_raw(-1i32)
+    defer { let _ = std.os.into_raw(move invalid) }
     out.push(net_send_edge_unit(try std.sys.Net.send(invalid, b"")))
+    out.push(net_send_edge_count(try std.sys.Net.send_from(invalid, tx, 4)))
     out.push(net_send_edge_count(try std.sys.Net.send_from(invalid, tx, tx.len())))
     out.push(net_send_edge_count(try std.sys.Net.send_vectored2(invalid, b"", b"")))
     out
@@ -131,7 +136,8 @@ test "SimNet and Net.Live agree on send offsets and empty writes before and afte
     std.sys.wsa_ensure()?
     let expected: Vec<str> = [
         "error:Invalid argument", "sent:0", "sent:2", "sent", "sent:0",
-        "sent", "sent:0", "sent:0", "sent", "sent:0", "sent:0",
+        "sent", "error:Invalid argument", "sent:0", "sent:0",
+        "sent", "error:Invalid argument", "sent:0", "sent:0",
     ]
     let simulated: Vec<str> = provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         net_send_edge_probe()?
