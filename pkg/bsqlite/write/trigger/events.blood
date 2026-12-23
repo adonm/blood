@@ -176,8 +176,11 @@ priv fn prepare_effect(mut p: Pager, cat: Catalog, table: TableId, mut frame: Ev
     }
     if frame.mode == .Some(.Replace) {
         let defaults = trigger_table_defaults(t, p.sql.now_ns)?
+        let dtmp = std.bytes.Bytes.new()
         for i in 0..next.vals.len() {
-            if rules.required[i] && next.vals[i] is .Null { next.vals[i] = defaults[i].clone() }
+            if rules.required[i] && next.vals[i] is .Null {
+                next.vals[i] = eval_col_default(t, rules, defaults.view_of(), i, live_sql(p), mut dtmp)?
+            }
         }
     }
     if t.generated_order.len() != 0 {

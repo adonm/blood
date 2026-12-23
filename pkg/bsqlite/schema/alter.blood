@@ -25,7 +25,7 @@ priv struct DefinitionSites {
 priv struct AlterRule {
     priv table: TableId, priv dependencies: bool = false, priv rejected: bool = false,
     priv label: Option<str> = .None, priv renamed: bool = false, priv reference_default: bool = false,
-    priv clock_default: bool = false, priv stored_added: bool = false,
+    priv non_constant_default: bool = false, priv stored_added: bool = false,
     priv rename_from: str = "", priv rename_to: str = "", priv drop_column: bool = false,
 }
 
@@ -200,8 +200,9 @@ priv fn add_definition(t: Table, sites: DefinitionSites, text: str, mut rule: Al
     if shadows_rowid(t, cols[0].name) || t.col_index(cols[0].name) is .Some { fail Error.Sql { at: end } }
     let desc = false
     let .Some(added) = parse_column_def(text, 0, text.len, mut desc) else { fail Error.Sql { at: end } }
+    if added.dflt is .Expr(expr) { let _ = bind_default_expr(expr)? }
     rule.reference_default = discard.references.len() != 0 && !(added.dflt is .Null | .None)
-    rule.clock_default = added.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp
+    rule.non_constant_default = added.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp | .Expr(_)
     rule.stored_added = added.generated && !added.generated_virtual
     if cols[0].not_null && (added.dflt is .Null | .None) {
         rule.label = .Some("sqlite_fail('Cannot add a NOT NULL column with default value NULL', 1)")

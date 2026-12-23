@@ -645,6 +645,7 @@ priv fn ss_row_values(spec: TreeSpec, t: Table, defaults: [OwnedVal], payload: [
             .Column(c) => {
                 if c.raw.to_u64() >= out.len() { fail Error.Corrupt }
                 if i < rec.types.len() { out[c.raw] = owned_of(rec_val(payload, rec, i)?, buf) }
+                else if dflt_short_unsupported(t.cols[c.raw].dflt) { fail Error.Unsupported }
             }
             .NullAlias => {
                 if t.rowid_alias is .Some(a) { out[a] = .Int(rowid) }
@@ -759,6 +760,66 @@ priv fn ss_check_exprs(t: Table, checks: [str], mut retained: u64) -> Vec<Query>
         bound.push(move q)
     }
     bound
+}
+
+priv enum CompiledDefault {
+    Ready(Query),
+    Unsupported,
+}
+
+priv struct DefaultExpr {
+    priv col: u32,
+    priv state: CompiledDefault,
+}
+
+/// Compile every `DEFAULT (expr)` column of `t`. When `strict` is true (new
+/// `CREATE TABLE` / `ALTER TABLE`), unsupported scalar features fail at DDL
+/// time; when `strict` is false (opening an existing SQLite file), they are
+/// recorded per-column so unrelated tables and explicit-value inserts work
+/// and only writes needing that default fail `Unsupported`.
+priv fn ss_default_exprs(t: Table, strict: bool, mut retained: u64) -> Vec<DefaultExpr> fails { Error } {
+    let bound: Vec<DefaultExpr> = []
+    for i in 0..t.cols.len() {
+        let .Expr(text) = t.cols[i].dflt else { continue }
+        match (try bind_default_expr(text)) {
+            .Ok(q) => {
+                charge(mut retained, 1024 + ss_query_bytes(q) + 128 * q.exprs.len())?
+                bound.push(DefaultExpr { col: i.to_u32(), state: .Ready(move q) })
+            }
+            .Err(e) => {
+                if strict || !(e is .Unsupported) { fail e }
+                bound.push(DefaultExpr { col: i.to_u32(), state: .Unsupported })
+            }
+        }
+    }
+    bound
+}
+
+priv fn default_expr_index(defaults: [DefaultExpr], ci: u32) -> Option<u64> {
+    for i in 0..defaults.len() {
+        if defaults[i].col == ci { return .Some(i) }
+    }
+    .None
+}
+
+/// Evaluate the default value for column `col` of `t` for one newly-inserted
+/// or default-assigned row, reusing pre-materialized `defaults` for literals
+/// and evaluating `DEFAULT (expr)` once per row with the statement's `SqlState`.
+priv fn eval_col_default(t: Table, rules: Rules, defaults: [OwnedVal], col: u64, sql: SqlState, mut tmp: std.bytes.Bytes) -> OwnedVal fails { Error } {
+    let c = t.cols[col]
+    if c.dflt is .Expr(_) {
+        let .Some(di) = default_expr_index(rules.defaults.view_of(), col.to_u32()) else { fail Error.Unsupported }
+        let .Ready(q) = rules.defaults[di].state else { fail Error.Unsupported }
+        let empty = TableRef { cols: [], root: 0, rowid_alias: .None }
+        let row = RowView { table: empty, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql }
+        tmp.clear()
+        let v: Val = eval_expr(q, row, q.cols[0].expr, mut tmp)?
+        let owned: OwnedVal = owned_of(v, Buf { row: b"", lits: q.lits.view_of(), agg: tmp.view_of() })
+        if owned is .Real(f) && std.f64.is_nan(f) { return .Null }
+        return coerce(move owned, c.affinity)
+    }
+    if c.dflt is .Unsupported { fail Error.Unsupported }
+    defaults[col].clone()
 }
 
 /// DDL is fully decoded at prepare. A drop refers to resolved tree IDs

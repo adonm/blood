@@ -17,9 +17,23 @@ priv enum Dflt {
     CurrentDate,
     CurrentTime,
     CurrentTimestamp,
-    /// A default this reader cannot evaluate (`DEFAULT (a + 1)`); reading a short row
-    /// for the column fails `Unsupported` instead of inventing a value.
+    /// A parenthesized default expression (`DEFAULT (unixepoch())`, `DEFAULT (1 + 2)`),
+    /// evaluated once per inserted row. SQLite forbids adding a non-constant default
+    /// to a non-empty table, so short-row reads still fail `Unsupported`.
+    Expr(str),
+    /// A default this reader cannot evaluate; reading a short row for the column
+    /// fails `Unsupported` instead of inventing a value.
     Unsupported,
+}
+
+@inline
+priv fn dflt_short_unsupported(d: Dflt) -> bool {
+    d is .Expr(_) | .Unsupported
+}
+
+@inline
+priv fn dflt_is_dynamic(d: Dflt) -> bool {
+    d is .CurrentDate | .CurrentTime | .CurrentTimestamp | .Expr(_) | .Unsupported
 }
 
 @derive(Copy, Eq)
@@ -357,8 +371,9 @@ priv fn parse_column_def(b: [u8], from: u64, to: u64, mut desc: bool) -> Option<
     })
 }
 
-priv fn default_token(b: [u8], t: Token, sign: u8) -> Dflt {
-    if t.kind == TK_QUOTED || t.kind == TK_STR { return if sign == '-' { Dflt.Unsupported } else { Dflt.Text(span_text(b, t)) } }
+priv fn default_token(b: [u8], t: Token, sign: u8, depth: u64) -> Dflt {
+    if t.kind == TK_STR { return if sign == '-' { Dflt.Unsupported } else { Dflt.Text(span_text(b, t)) } }
+    if t.kind == TK_QUOTED { return if depth == 0 && sign == 0 { Dflt.Text(span_text(b, t)) } else { Dflt.Unsupported } }
     if t.kind == TK_NUM {
         if sign == '-' && neg_int_min(b, t) is .Some { return Dflt.Int(std.i64.MIN) }
         let .Some(v) = literal_number(b, t) else { return Dflt.Unsupported }
@@ -381,9 +396,9 @@ priv fn default_token(b: [u8], t: Token, sign: u8) -> Dflt {
     Dflt.Unsupported
 }
 
-/// Parses the constant after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
-/// x'..' blob, or a parenthesized version of one of those. Returns the value and the
-/// offset just past it.
+/// Parses the value after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
+/// x'..' blob, a parenthesized constant, or a parenthesized SQL expression
+/// (`Dflt.Expr`). Returns the value and the offset just past it.
 priv fn parse_default(b: [u8], at: u64, to: u64, depth: u64) -> (Dflt, u64) {
     if depth >= 32 { return (Dflt.Unsupported, to) }
     let t: Token = lex_at(b, at)
@@ -399,24 +414,33 @@ priv fn parse_default(b: [u8], at: u64, to: u64, depth: u64) -> (Dflt, u64) {
         next = tok_after(lit_tok)
     }
     if lit_tok.kind == TK_PUNCT && b[lit_tok.off] == '(' {
+        // SQLite syntax rejects an unparenthesized sign before `(` (e.g. `DEFAULT -(1)`).
+        if depth == 0 && sign != 0 { return (Dflt.Unsupported, next) }
         let close: u64 = find_close_paren(b, lit_tok.off)
         if close >= to { return (Dflt.Unsupported, close) }
         let inner: (Dflt, u64) = parse_default(b, lit_tok.off + 1, close, depth + 1)
-        // exactly one constant inside the parens
         let after: Token = lex_at(b, inner.1)
-        if after.kind != TK_END && tok_after(after) <= close { return (Dflt.Unsupported, close + 1) }
-        if sign == '-' {
-            if inner.0 is .Int(n) {
-                if n == std.i64.MIN { return (Dflt.Real(9223372036854775808.0), close + 1) }
-                return (Dflt.Int(0 - n), close + 1)
+        let single_const: bool = !(inner.0 is .Unsupported | .Expr(_)) && (after.kind == TK_END || tok_after(after) > close)
+        if single_const {
+            if sign == '-' {
+                if inner.0 is .Int(n) {
+                    if n == std.i64.MIN { return (Dflt.Real(9223372036854775808.0), close + 1) }
+                    return (Dflt.Int(0 - n), close + 1)
+                }
+                if inner.0 is .Real(f) { return (Dflt.Real(0.0 - f), close + 1) }
+                if inner.0 is .Null { return (Dflt.Null, close + 1) }
+                return (Dflt.Unsupported, close + 1)
             }
-            if inner.0 is .Real(f) { return (Dflt.Real(0.0 - f), close + 1) }
-            if inner.0 is .Null { return (Dflt.Null, close + 1) }
-            return (Dflt.Unsupported, close + 1)
+            return (inner.0, close + 1)
         }
-        return (inner.0, close + 1)
+        if depth == 0 {
+            let expr: str = raw_text(b, Token { kind: TK_IDENT, off: lit_tok.off + 1, len: close - lit_tok.off - 1 }).trim()
+            if expr.len == 0 { return (Dflt.Unsupported, close + 1) }
+            return (Dflt.Expr(expr), close + 1)
+        }
+        return (Dflt.Unsupported, close + 1)
     }
-    let value = default_token(b, lit_tok, sign)
+    let value = default_token(b, lit_tok, sign, depth)
     // An unparenthesized bare default is a string, not a column
     // reference; SQL clock keywords already resolved in `default_token`.
     if value is .Unsupported && depth == 0 && sign == 0 && lit_tok.kind == TK_IDENT &&

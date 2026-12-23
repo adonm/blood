@@ -2995,3 +2995,117 @@ test "multi-table DML keeps single-row writes in .Delta and matches full admitte
         }
     }
 }
+
+test "expression defaults issue #1824 open_rw reopen and unrelated table writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-1824")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/expr.db"
+
+        // Create schema matching #1824 and close cleanly.
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, added INTEGER DEFAULT (unixepoch())); CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")?
+        }
+
+        // Reopen with open_rw (existing DB with DEFAULT (unixepoch()) must stay writable).
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            db.set_clock_wall_ns(1700000000 * 1_000_000_000)
+
+            // Unrelated table write succeeds.
+            let _ = db.exec("INSERT INTO notes VALUES (1, 'unrelated table')")?
+            // Omitted default, DEFAULT VALUES, and explicit value all work.
+            let _ = db.exec("INSERT INTO items(id) VALUES (1)")?
+            let _ = db.exec("INSERT INTO items DEFAULT VALUES")?
+            let _ = db.exec("INSERT INTO items(id, added) VALUES (10, 42)")?
+
+            // Prepared INSERT advances with updated clock (target_uses_clock).
+            db.set_clock_wall_ns(1700000123 * 1_000_000_000)
+            let st = db.prepare("INSERT INTO items(id) VALUES (?)")?
+            let run = try {
+                st.bind(1, .Int(20))?
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 1")? == 1700000000i64
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 2")? == 1700000000i64
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 10")? == 42i64
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 20")? == 1700000123i64
+            assert connection_int(mut db, "SELECT count(*) FROM notes")? == 1i64
+
+            // UPDATE and DELETE on expression-default table work without re-evaluating defaults.
+            let _ = db.exec("UPDATE items SET added = 99 WHERE id = 10")?
+            let _ = db.exec("DELETE FROM items WHERE id = 2")?
+            assert connection_int(mut db, "SELECT added FROM items WHERE id = 10")? == 99i64
+            assert connection_int(mut db, "SELECT count(*) FROM items")? == 3i64
+        }
+
+        // Reopen read-only and verify PRAGMA table_info exposes stripped dflt_value.
+        {
+            let ro = Database.open(path)?
+            defer Database.close(move ro)
+            let ti = ro.query("PRAGMA table_info(items)")?
+            assert ti.rows.len() == 2
+            assert ti.rows[1].vals[4] is .Text(b) && (std.text.from_utf8_slice(b.view_of()) ?? "") == "unixepoch()"
+        }
+    }
+}
+
+test "expression defaults evaluate per row with affinity, STRICT, UPSERT, REPLACE, triggers, and FK" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-expr-dflt-all", "")?
+        defer Database.close(move db)
+        db.set_clock_wall_ns(1700000000 * 1_000_000_000)
+
+        // Multiple expression forms + per-row randomblob + affinity coercion.
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, sum_v INTEGER DEFAULT (1 + 2), lo TEXT DEFAULT (lower('HI')), dt TEXT DEFAULT (datetime('now')), st TEXT DEFAULT (strftime('%s', 'now')), ct TEXT DEFAULT (CURRENT_TIMESTAMP), tok TEXT DEFAULT (lower(hex(randomblob(8)))), txt_num TEXT DEFAULT (1 + 2), int_str INTEGER DEFAULT ('4' || '2'), real_num REAL DEFAULT (1 + 2), neg_v INTEGER DEFAULT (-(1 + 2)), neg_s INTEGER DEFAULT (-'5'))")?
+        let _ = db.exec("INSERT INTO t(id) VALUES (1), (2)")?
+        assert connection_int(mut db, "SELECT sum_v FROM t WHERE id = 1")? == 3i64
+        assert connection_int(mut db, "SELECT int_str FROM t WHERE id = 1")? == 42i64
+        assert connection_int(mut db, "SELECT neg_v FROM t WHERE id = 1")? == -3i64
+        assert connection_int(mut db, "SELECT neg_s FROM t WHERE id = 1")? == -5i64
+        assert connection_int(mut db, "SELECT typeof(txt_num) = 'text' AND txt_num = '3' AND typeof(real_num) = 'real' AND lo = 'hi' AND dt = '2023-11-14 22:13:20' AND st = '1700000000' AND ct = '2023-11-14 22:13:20' AND length(tok) = 16 FROM t WHERE id = 1")? == 1i64
+        // Per-row evaluation: distinct random tokens for row 1 vs row 2.
+        assert connection_int(mut db, "SELECT (SELECT tok FROM t WHERE id = 1) != (SELECT tok FROM t WHERE id = 2)")? == 1i64
+
+        // REPLACE fills NOT NULL expression default when explicit NULL is supplied.
+        let _ = db.exec("CREATE TABLE rep(id INTEGER PRIMARY KEY, x INTEGER NOT NULL DEFAULT (10 + 5))")?
+        let _ = db.exec("INSERT OR REPLACE INTO rep VALUES (1, NULL)")?
+        assert connection_int(mut db, "SELECT x FROM rep WHERE id = 1")? == 15i64
+
+        // CHECK and GENERATED columns see the evaluated expression default.
+        let _ = db.exec("CREATE TABLE gc(a INT DEFAULT (2 + 3) CHECK (a = 5), b INT GENERATED ALWAYS AS (a * 10) STORED)")?
+        let _ = db.exec("INSERT INTO gc DEFAULT VALUES")?
+        assert connection_int(mut db, "SELECT a * 100 + b FROM gc")? == 550i64
+
+        // STRICT table enforces type after affinity on evaluated expression default.
+        let _ = db.exec("CREATE TABLE s_ok(a INT DEFAULT (1 + 2), b TEXT DEFAULT (1 + 2)) STRICT; INSERT INTO s_ok DEFAULT VALUES")?
+        assert connection_int(mut db, "SELECT typeof(a) = 'integer' AND a = 3 AND typeof(b) = 'text' AND b = '3' FROM s_ok")? == 1i64
+        let _ = db.exec("CREATE TABLE s_bad(a INT DEFAULT ('not_an_int')) STRICT")?
+        assert (try db.exec("INSERT INTO s_bad DEFAULT VALUES")) is .Err(.Constraint)
+
+        // WITHOUT ROWID and UPSERT with expression defaults.
+        let _ = db.exec("CREATE TABLE wr(k TEXT PRIMARY KEY DEFAULT ('k' || '1'), v INT DEFAULT (2 * 3)) WITHOUT ROWID; INSERT INTO wr DEFAULT VALUES")?
+        assert connection_int(mut db, "SELECT k = 'k1' AND v = 6 FROM wr")? == 1i64
+        let _ = db.exec("CREATE TABLE up(id INT PRIMARY KEY, v INT DEFAULT (10 + 20)); INSERT INTO up(id) VALUES (1); INSERT INTO up(id) VALUES (1) ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1")?
+        assert connection_int(mut db, "SELECT v FROM up WHERE id = 1")? == 31i64
+
+        // INTEGER PRIMARY KEY auto-rowid ignores DEFAULT (expr).
+        let _ = db.exec("CREATE TABLE ipk(id INTEGER PRIMARY KEY DEFAULT (100 + 23), v TEXT); INSERT INTO ipk(v) VALUES ('a')")?
+        assert connection_int(mut db, "SELECT id FROM ipk")? == 1i64
+
+        // Trigger inserting into a table with expression defaults evaluates them with live clock.
+        let _ = db.exec("CREATE TABLE audit(id INTEGER PRIMARY KEY, src INT, ts INT DEFAULT (unixepoch()), tag TEXT DEFAULT ('t' || '1')); CREATE TABLE src(id INTEGER PRIMARY KEY); CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO audit(src) VALUES (new.id); END; INSERT INTO src VALUES (7)")?
+        assert connection_int(mut db, "SELECT src = 7 AND ts = 1700000000 AND tag = 't1' FROM audit")? == 1i64
+
+        // FK ON DELETE SET DEFAULT evaluates expression default.
+        let _ = db.exec("PRAGMA foreign_keys = ON; CREATE TABLE p(id INT PRIMARY KEY); INSERT INTO p VALUES (1), (3); CREATE TABLE c(id INT PRIMARY KEY, pid INT DEFAULT (1 + 2) REFERENCES p(id) ON DELETE SET DEFAULT); INSERT INTO c VALUES (10, 1); DELETE FROM p WHERE id = 1")?
+        assert connection_int(mut db, "SELECT pid FROM c WHERE id = 10")? == 3i64
+    }
+}

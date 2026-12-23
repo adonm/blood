@@ -409,19 +409,27 @@ priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mut cols: Vec<ColDd
             d.at = next
         } else if tok_is(b, t, "DEFAULT") {
             let first = d.peek()
-            let value_head = first
-            while tok_punct(b, value_head, '(') { value_head = lex_at(b, tok_after(value_head)) }
-            if value_head != first && value_head.kind == TK_QUOTED { fail Error.Unsupported }
-            if tok_punct(b, value_head, '+') || tok_punct(b, value_head, '-') {
-                let arg = lex_at(b, tok_after(value_head))
+            let paren: bool = tok_punct(b, first, '(')
+            if !paren && (tok_punct(b, first, '+') || tok_punct(b, first, '-')) {
+                let arg = lex_at(b, tok_after(first))
                 if arg.kind != TK_NUM && !tok_is(b, arg, "NULL") { fail Error.Unsupported }
             }
             let (value, next) = parse_default(b, d.at, to, 0)
             if value is .Blob(hex) {
                 let bytes: Vec<u8> = []
                 let _ = decode_blob(mut bytes, hex, first.off)?
+            } else if value is .Expr(expr) {
+                // Reject syntax errors, column references, subqueries, parameters,
+                // aggregates and windows eagerly (SQLite forbids them in CREATE TABLE).
+                // Unsupported scalar features (e.g. a custom UDF or REGEXP in an
+                // existing SQLite file) are deferred here so opening the database does
+                // not make unrelated tables read-only; CREATE/ALTER TABLE still reject
+                // them via `ss_default_exprs(..., true, ...)`.
+                let check = try bind_default_expr(expr)
+                if check is .Err(e) && !(e is .Unsupported) { fail e }
             }
             if value is .Unsupported || next <= d.at || next > to {
+                if paren { fail Error.Sql { at: first.off } }
                 fail Error.Unsupported
             }
             d.at = next

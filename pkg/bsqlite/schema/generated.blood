@@ -121,6 +121,39 @@ priv fn bind_generated_text(t: TableRef, text: str) -> Query fails { Error } {
     q0
 }
 
+/// Parse and validate a `DEFAULT (expr)` column default as a standalone scalar
+/// expression with no column references, subqueries, parameters, aggregates,
+/// window functions, or FTS operators. Unlike generated columns, SQLite permits
+/// non-deterministic and date/time functions in `DEFAULT (expr)`.
+priv fn bind_default_expr(text: str) -> Query fails { Error } {
+    let q = try { parse_schema_expr(text)? } catch {
+        e => {
+            if e is .Usage { fail Error.Sql { at: 0 } }
+            fail e
+        }
+    }
+    if !is_plain_schema_query(q) { fail Error.Sql { at: 0 } }
+    let empty = TableRef { cols: [], root: 0, rowid_alias: .None }
+    try { bind_query(mut q, empty)? } catch {
+        e => {
+            if e is .NotFound { fail Error.Sql { at: 0 } }
+            fail e
+        }
+    }
+    for node in q.exprs {
+        match node.kind {
+            .Col(_) | .CmpCol(_) | .Rowid | .Name(_) | .Star | .Agg(_) | .Win(_) | .Extension(_) => {
+                fail Error.Sql { at: 0 }
+            }
+            .Call(c) => {
+                if c.func is .Core(.FtsMatch | .FtsCheck) { fail Error.Sql { at: 0 } }
+            }
+            _ => (),
+        }
+    }
+    q
+}
+
 priv fn generated_dep(q: Query, ci: u32) -> bool {
     for node in q.exprs {
         match node.kind {

@@ -337,7 +337,7 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
             if t.rowid_alias == .Some(i.to_u32()) { continue }
             if omitted[i] || (!events && plan.policy == .Some(.Replace) && rules.required[i] && row.vals[i] is .Null) {
                 // An omitted value must outlive the statement's defaults.
-                row.vals[i] = defaults[i].clone()
+                row.vals[i] = eval_col_default(t, rules, defaults.view_of(), i, live_sql(p), mut gtmp)?
             }
         }
         compute_generated_row(t, mut row, mut gtmp, live_sql(p))?
@@ -436,7 +436,7 @@ priv fn fast_insert_plan(cat: Catalog, prog: Program) -> Option<FastInsert> {
     let t = cat.schema.tables[table.raw]
     if !fast_table(cat, table, t.cols.len()) { return .None }
     for c in t.cols {
-        if c.dflt is .CurrentDate | .CurrentTime | .CurrentTimestamp | .Unsupported { return .None }
+        if dflt_is_dynamic(c.dflt) { return .None }
     }
     let .Ok(defaults) = try ss_defaults_at(t, 0) else { return .None }
     .Some(FastInsert { table, defaults })

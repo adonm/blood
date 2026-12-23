@@ -236,7 +236,8 @@ test "write_table refuses unsupported constraints instead of approximating them"
     assert dt_unsupported("CREATE TABLE t(a INT COLLATE FOO)")
     let clock = write_table("CREATE TABLE t(a INT DEFAULT CURRENT_TIMESTAMP)")?
     assert clock.table.cols[0].dflt is .CurrentTimestamp
-    assert dt_unsupported("CREATE TABLE t(a INT DEFAULT (1 + 2))")
+    let expr_dflt = write_table("CREATE TABLE t(a INT DEFAULT (1 + 2))")?
+    assert expr_dflt.table.cols[0].dflt is .Expr(e) && e == "1 + 2"
     assert dt_unsupported("CREATE TEMP TABLE t(a INT)")
     assert dt_unsupported("CREATE TABLE t AS SELECT 1")
 }
@@ -381,16 +382,17 @@ test "write_table allows trailing whitespace and comments after parameterized ty
 
 test "default_token rejects overflowing -0x8000000000000000 hex literal" {
     assert dt_unsupported("CREATE TABLE t_hex_min(a DEFAULT -0x8000000000000000, b)")
-    assert dt_unsupported("CREATE TABLE t_hex_min_p(a DEFAULT (-0x8000000000000000), b)")
+    assert dt_sql("CREATE TABLE t_hex_min_p(a DEFAULT (-0x8000000000000000), b)")
     let ok = write_table("CREATE TABLE t_dec_min(a DEFAULT -9223372036854775808, b)")?
     assert ok.table.cols.len() == 2
 }
 
-test "table_columns rejects unary minus on non-numeric DEFAULT tokens and parens" {
+test "table_columns classifies unary minus on non-numeric DEFAULT tokens and parens" {
     let p: Vec<IndexKey> = []
     let cols = table_columns("CREATE TABLE t(a DEFAULT -'5', b DEFAULT (-'5'), c DEFAULT (-'abc'), d DEFAULT (-TRUE), e DEFAULT (-('5')), f DEFAULT (-(CURRENT_DATE)), g DEFAULT (-NULL), h DEFAULT (-5), i DEFAULT (+'5'))", mut p)
     assert cols.len() == 9
-    for k in 0..6 { assert cols[k].dflt is .Unsupported }
+    assert cols[0].dflt is .Unsupported
+    for k in 1..6 { assert cols[k].dflt is .Expr(_) }
     assert cols[6].dflt is .Null
     assert cols[7].dflt is .Int(n) && n == -5
     assert cols[8].dflt is .Text(t) && t == "5"
@@ -724,4 +726,58 @@ test "schema expressions reject structural escapes and keep nested or commented 
     assert dated.predicate == "date('2025-01-01') IS NOT NULL"
     let commented = write_index("CREATE INDEX i ON t(a) WHERE a = 1 -- )", d.table)?
     assert commented.predicate == "a = 1 -- )"
+}
+
+test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowed forms" {
+    for good in [
+        "CREATE TABLE t(a INTEGER DEFAULT (unixepoch()))",
+        "CREATE TABLE t(a INTEGER DEFAULT (1 + 2))",
+        "CREATE TABLE t(a TEXT DEFAULT (datetime('now')))",
+        "CREATE TABLE t(a TEXT DEFAULT (strftime('%s', 'now')))",
+        "CREATE TABLE t(a TEXT DEFAULT (lower(hex(randomblob(16)))))",
+        "CREATE TABLE t(a TEXT DEFAULT (lower('HI')))",
+        "CREATE TABLE t(a INTEGER DEFAULT (-(1 + 2)))",
+        "CREATE TABLE t(a INTEGER DEFAULT (+(1 + 2)))",
+        "CREATE TABLE t(a INTEGER DEFAULT (-'5'))",
+        "CREATE TABLE t(a TEXT DEFAULT (CASE WHEN 1 THEN 'yes' ELSE 'no' END))",
+        "CREATE TABLE t(a INTEGER DEFAULT (CAST('42' AS INT)))",
+    ] {
+        let d = write_table(good)?
+        assert d.table.cols[0].dflt is .Expr(_)
+        let retained = 0u64
+        let defs = ss_default_exprs(d.table, true, mut retained)?
+        assert defs.len() == 1 && defs[0].state is .Ready(_)
+    }
+    // Malformed, non-constant, or disallowed DEFAULT (expr) forms fail with Error.Sql.
+    for bad in [
+        "CREATE TABLE t(a INT, b INT DEFAULT (a + 1))",
+        "CREATE TABLE t(a INT DEFAULT (rowid))",
+        "CREATE TABLE t(a INT DEFAULT (\"hi\"))",
+        "CREATE TABLE t(a INT DEFAULT (word))",
+        "CREATE TABLE t(a INT DEFAULT ((SELECT 1)))",
+        "CREATE TABLE t(a INT DEFAULT (EXISTS (SELECT 1)))",
+        "CREATE TABLE t(a INT DEFAULT (?))",
+        "CREATE TABLE t(a INT DEFAULT (?1))",
+        "CREATE TABLE t(a INT DEFAULT (count(*)))",
+        "CREATE TABLE t(a INT DEFAULT (row_number() OVER ()))",
+        "CREATE TABLE t(a INT DEFAULT ())",
+        "CREATE TABLE t(a INT DEFAULT (1 + ))",
+        "CREATE TABLE t(a INT DEFAULT (1, 2))",
+    ] {
+        assert dt_sql(bad)
+    }
+    // Unsupported scalar features (custom UDFs / REGEXP / MATCH) are rejected on CREATE TABLE
+    // (strict=true) but deferred per-column when opening an existing DB (strict=false)
+    // so unrelated tables stay writable.
+    for udf in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (custom_udf(1)))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('a' REGEXP 'b'))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('a' MATCH 'b'))",
+    ] {
+        let d = write_table(udf)?
+        let retained = 0u64
+        assert (try ss_default_exprs(d.table, true, mut retained)) is .Err(.Unsupported)
+        let deferred = ss_default_exprs(d.table, false, mut retained)?
+        assert deferred.len() == 1 && deferred[0].col == 1 && deferred[0].state is .Unsupported
+    }
 }

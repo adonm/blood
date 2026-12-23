@@ -125,7 +125,7 @@ priv fn simple_default(c: ColSpec) -> Option<OwnedVal> {
     match c.dflt {
         .None => .Some(.Null),
         .Null => .Some(.Null),
-        .Unsupported => .Some(.Null),
+        .Expr(_) | .Unsupported => .None,
         .Int(n) => if c.affinity is .Real { .Some(.Real(n.to_f64())) }
             else if c.affinity is .Text { .None }
             else { .Some(.Int(n)) },
