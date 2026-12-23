@@ -273,8 +273,9 @@ priv fn lint_core(subject: LintSubject, cfg: LintConfig, intrinsic_only: bool) -
     let check_hash_mul = rule_on(allowed_mask, RuleId.UncheckedHashMul)
     let check_redundant_wrap = rule_on(allowed_mask, RuleId.RedundantOverflowWrap)
     let check_bare_interp = rule_on(allowed_mask, RuleId.BareInterpAccess)
-        && subject.checked is Option.Some
+        && subject.checked is .Some
         && subject.source.len != 0u64
+        && subject.expr_spans.len() != 0u64
     let check_perf_idioms_on = rule_on(allowed_mask, RuleId.CloneThenClear)
         || rule_on(allowed_mask, RuleId.ReversePopDrain)
         || rule_on(allowed_mask, RuleId.WhilePushGrow)
@@ -438,7 +439,7 @@ priv fn lint_core(subject: LintSubject, cfg: LintConfig, intrinsic_only: bool) -
         check_ui_idioms(subject, allowed_mask, has_synthetic, synthetic, mut out)
     }
     if check_bare_interp {
-        check_bare_interp_access(subject, ff.has_quote, synthetic, mut out)
+        check_bare_interp_access(subject, has_synthetic, synthetic, mut out)
     }
 
     let has_checked = match subject.checked {
