@@ -167,12 +167,19 @@ pub fn DictKeyType.byte_width(k: DictKeyType) -> u64 {
     }
 }
 
+priv const PATH_ROOT: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct PathNode {
+    parent: u64
+    step: u64
+}
+
 @derive(Copy)
 priv struct SchemaDictRef {
     id: i64
     col_idx: u64
-    path_start: u64
-    path_len: u64
+    path_node: u64
     desc_start: u64
     has_auto_desc: bool
 }
@@ -184,7 +191,7 @@ priv enum ValidateMode {
 }
 
 priv struct SchemaDictIndex {
-    paths: Vec<u64>
+    nodes: Vec<PathNode>
     refs: Vec<SchemaDictRef>
 }
 
@@ -193,11 +200,27 @@ priv struct DictWalk {
     col_idx: u64
     next_auto_id: i64
     cur_path: Vec<u64>
-    paths: Vec<u64>
+    committed_depth: u64
+    cur_node: u64
+    nodes: Vec<PathNode>
     refs: Vec<SchemaDictRef>
 }
 
-/// Resolve a dictionary field's IPC dictionary ID in post-order (matching `encode_field_fb`).
+/// Unwind a parent-linked dictionary path into the tail of `buf`, returning its start index.
+priv fn unwind_dict_path(nodes: [PathNode], head: u64, mut buf: [u64; 64]) -> u64 fails { Error } {
+    let start: u64 = 64u64
+    let cur: u64 = head
+    while cur != PATH_ROOT {
+        if start == 0u64 { fail Error.DepthLimit }
+        if cur >= nodes.len() { fail Error.OutOfBounds }
+        start -= 1u64
+        buf[start] = nodes[cur].step
+        cur = nodes[cur].parent
+    }
+    start
+}
+
+/// Resolve a dictionary field's IPC dictionary ID in post-order (shared by `Schema.validate` and `encode_field_fb`).
 priv fn resolve_dict_id(dict_id: Option<i64>, mut next_auto_id: i64) -> i64 {
     match dict_id {
         .Some(explicit) => explicit
@@ -243,15 +266,14 @@ priv fn with_field_at<R>(
 
 priv fn with_dict_value_type_at<R>(
     s: Schema,
-    dict_paths: [u64],
+    nodes: [PathNode],
     dr: SchemaDictRef,
     visit: |DataType| -> R from {}
 ) -> R from {} fails { Error } {
     if dr.col_idx >= s.fields.len() { fail Error.OutOfBounds }
-    if dr.path_start > dict_paths.len() || dr.path_len > dict_paths.len() - dr.path_start {
-        fail Error.OutOfBounds
-    }
-    let path: [u64] = dict_paths[dr.path_start..dr.path_start + dr.path_len]
+    let buf: [u64; 64] = [0u64; 64]
+    let start: u64 = unwind_dict_path(nodes, dr.path_node, mut buf)?
+    let path: [u64] = buf[start..64u64]
     let res: Result<R, Error> = with_field_at<Result<R, Error>>(
         s.fields[dr.col_idx],
         path,
@@ -266,6 +288,81 @@ priv fn with_dict_value_type_at<R>(
     res?
 }
 
+priv fn clone_field_resolved(f: Field, refs: [SchemaDictRef], mut cursor: u64) -> Field fails { Error } {
+    let dt: DataType = clone_dt_resolved(f.data_type, refs, mut cursor)?
+    let dict_id: Option<i64> = if dt is .Dictionary { .. } {
+        if cursor >= refs.len() { fail Error.OutOfBounds }
+        let id: i64 = refs[cursor].id
+        cursor += 1u64
+        .Some(id)
+    } else {
+        f.dict_id
+    }
+    Field {
+        name: f.name.clone(),
+        data_type: move dt,
+        nullable: f.nullable,
+        dict_id,
+        metadata: f.metadata.clone(),
+    }
+}
+
+priv fn clone_dt_resolved(dt: DataType, refs: [SchemaDictRef], mut cursor: u64) -> DataType fails { Error } {
+    match dt {
+        .List { item } => .List { item: Box.new(clone_field_resolved(item.view(), refs, mut cursor)?) }
+        .LargeList { item } => .LargeList { item: Box.new(clone_field_resolved(item.view(), refs, mut cursor)?) }
+        .FixedSizeList { item, list_size } => .FixedSizeList {
+            item: Box.new(clone_field_resolved(item.view(), refs, mut cursor)?),
+            list_size,
+        }
+        .Struct { fields } => {
+            let out: Vec<Field> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                out.push(clone_field_resolved(fields[i], refs, mut cursor)?)
+            }
+            .Struct { fields: move out }
+        }
+        .Dictionary { key_type, value_type, ordered } => .Dictionary {
+            key_type,
+            value_type: Box.new(clone_dt_resolved(value_type.view(), refs, mut cursor)?),
+            ordered,
+        }
+        _ => dt.clone()
+    }
+}
+
+/// Clone the `value_type` of `index.refs[ref_idx]`, filling any auto-assigned descendant
+/// dictionary `dict_id`s from `index.refs[desc_start..ref_idx]` in post-order.
+priv fn clone_resolved_dict_value_type(
+    s: Schema,
+    index: SchemaDictIndex,
+    ref_idx: u64
+) -> DataType fails { Error } requires ref_idx < index.refs.len() {
+    let dr: SchemaDictRef = index.refs[ref_idx]
+    if !dr.has_auto_desc {
+        return with_dict_value_type_at<DataType>(
+            s,
+            index.nodes.view_of(),
+            dr,
+            |vt: DataType| -> DataType { vt.clone() },
+        )?
+    }
+    let res: Result<DataType, Error> = with_dict_value_type_at<Result<DataType, Error>>(
+        s,
+        index.nodes.view_of(),
+        dr,
+        |vt: DataType| -> Result<DataType, Error> {
+            try {
+                let cursor: u64 = dr.desc_start
+                let cloned: DataType = clone_dt_resolved(vt, index.refs.view_of(), mut cursor)?
+                if cursor != ref_idx { fail Error.InvalidSchema }
+                .Ok(move cloned)
+            } catch { e => .Err(e) }
+        },
+    )?
+    res?
+}
+
 priv fn validate_child_field(f: Field, depth: u64, step: u64, mut walk: DictWalk) -> bool fails { Error } {
     if walk.mode is .StructureOnly {
         return validate_data_type(f.data_type, depth, mut walk)?
@@ -273,6 +370,11 @@ priv fn validate_child_field(f: Field, depth: u64, step: u64, mut walk: DictWalk
     walk.cur_path.push(step)
     let has_auto: bool = validate_field(f, depth, mut walk)?
     let _ = walk.cur_path.pop() ?? 0u64
+    if walk.cur_path.len() < walk.committed_depth {
+        if walk.cur_node >= walk.nodes.len() { fail Error.OutOfBounds }
+        walk.cur_node = walk.nodes[walk.cur_node].parent
+        walk.committed_depth = walk.cur_path.len()
+    }
     has_auto
 }
 
@@ -329,16 +431,16 @@ priv fn validate_field(f: Field, depth: u64, mut walk: DictWalk) -> bool fails {
     if f.data_type is .Dictionary { .. } {
         let is_auto: bool = f.dict_id is .None
         let did: i64 = resolve_dict_id(f.dict_id, mut walk.next_auto_id)
-        let path_start: u64 = walk.paths.len()
-        let path_len: u64 = walk.cur_path.len()
-        for k in 0u64..path_len {
-            walk.paths.push(walk.cur_path[k])
+        for k in walk.committed_depth..walk.cur_path.len() {
+            let next_idx: u64 = walk.nodes.len()
+            walk.nodes.push(PathNode { parent: walk.cur_node, step: walk.cur_path[k] })
+            walk.cur_node = next_idx
         }
+        walk.committed_depth = walk.cur_path.len()
         walk.refs.push(SchemaDictRef {
             id: did,
             col_idx: walk.col_idx,
-            path_start,
-            path_len,
+            path_node: walk.cur_node,
             desc_start,
             has_auto_desc: child_has_auto,
         })
@@ -347,19 +449,19 @@ priv fn validate_field(f: Field, depth: u64, mut walk: DictWalk) -> bool fails {
     child_has_auto
 }
 
-priv fn check_dict_ref_compat(s: Schema, dict_paths: [u64], prev: SchemaDictRef, cur: SchemaDictRef) fails { Error } {
+priv fn check_dict_ref_compat(s: Schema, nodes: [PathNode], prev: SchemaDictRef, cur: SchemaDictRef) fails { Error } {
     if prev.has_auto_desc || cur.has_auto_desc {
         fail Error.InvalidSchema
     }
     let eq_res: Result<bool, Error> = with_dict_value_type_at<Result<bool, Error>>(
         s,
-        dict_paths,
+        nodes,
         prev,
         |pvt: DataType| -> Result<bool, Error> {
             try {
                 .Ok(with_dict_value_type_at<bool>(
                     s,
-                    dict_paths,
+                    nodes,
                     cur,
                     |cvt: DataType| -> bool { pvt == cvt },
                 )?)
@@ -381,14 +483,16 @@ priv fn collect_validated_schema_dicts(s: Schema) -> SchemaDictIndex fails { Err
         col_idx: 0u64,
         next_auto_id: 0i64,
         cur_path: [],
-        paths: [],
+        committed_depth: 0u64,
+        cur_node: PATH_ROOT,
+        nodes: [],
         refs: [],
     }
     for col_idx in 0u64..s.fields.len() {
         walk.col_idx = col_idx
         let _ = validate_field(s.fields[col_idx], 0u64, mut walk)?
     }
-    let index: SchemaDictIndex = SchemaDictIndex { paths: move walk.paths, refs: move walk.refs }
+    let index: SchemaDictIndex = SchemaDictIndex { nodes: move walk.nodes, refs: move walk.refs }
     let n: u64 = index.refs.len()
     if n <= 1u64 {
         return index
@@ -403,7 +507,7 @@ priv fn collect_validated_schema_dicts(s: Schema) -> SchemaDictIndex fails { Err
     if sorted {
         for i in 1u64..n {
             if index.refs[i].id == index.refs[i - 1u64].id {
-                check_dict_ref_compat(s, index.paths.view_of(), index.refs[i - 1u64], index.refs[i])?
+                check_dict_ref_compat(s, index.nodes.view_of(), index.refs[i - 1u64], index.refs[i])?
             }
         }
         return index
@@ -421,7 +525,7 @@ priv fn collect_validated_schema_dicts(s: Schema) -> SchemaDictIndex fails { Err
     })
     for i in 1u64..n {
         if pairs[i].0 == pairs[i - 1u64].0 {
-            check_dict_ref_compat(s, index.paths.view_of(), index.refs[pairs[i - 1u64].1], index.refs[pairs[i].1])?
+            check_dict_ref_compat(s, index.nodes.view_of(), index.refs[pairs[i - 1u64].1], index.refs[pairs[i].1])?
         }
     }
     index
@@ -435,7 +539,9 @@ pub fn DataType.validate(dt: DataType, depth: u64) fails { Error } {
         col_idx: 0u64,
         next_auto_id: 0i64,
         cur_path: [],
-        paths: [],
+        committed_depth: 0u64,
+        cur_node: PATH_ROOT,
+        nodes: [],
         refs: [],
     }
     let _ = validate_data_type(dt, depth, mut walk)?
