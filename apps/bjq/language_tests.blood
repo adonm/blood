@@ -7,17 +7,17 @@ namespace bjq
 /// CLI flag combinations passed to `cli_text`; `BundledNc` passes one argv word (`-nc`),
 /// while `SplitNc` passes two separate words (`-n`, `-c`).
 @derive(Copy)
-priv enum CliFlags { Plain, Compact, Null, BundledNc, SplitNc }
+priv enum CliCase.Flags { Plain, Compact, Null, BundledNc, SplitNc }
 
-priv enum ErrMatch { Any, Empty, Contains(str), NonEmpty }
+priv enum CliCase.Stderr { Any, Empty, Contains(str), NonEmpty }
 
 priv struct CliCase {
     priv stdin: str,
-    priv flags: CliFlags,
+    priv flags: CliCase.Flags,
     priv filter: str,
     priv rc: u8,
     priv out: str,
-    priv err: ErrMatch,
+    priv err: CliCase.Stderr,
 }
 
 priv fn expect_eval(filter: str, input: str, want: str) needs { std.r#test.Asserts } fails { Fault } {
@@ -75,7 +75,7 @@ priv fn check_cli(cases: [CliCase]) needs { std.r#test.Asserts } fails { Fault, 
 }
 
 priv fn wrap_query(open: str, mid: str, close: str, depth: u64) -> str {
-    let out: str = ""
+    let out = ""
     for _ in 0..depth { out.push(open) }
     out.push(mid)
     for _ in 0..depth { out.push(close) }
@@ -85,9 +85,9 @@ priv fn wrap_query(open: str, mid: str, close: str, depth: u64) -> str {
 priv fn eval_with_var(move filter: str, move name: str, move val: str, want: str) needs { std.r#test.Asserts } fails { Fault } {
     let vars: Vec<Var> = []
     vars.push(Var { name: move name, value: .Str(move val) })
-    let ast: Ast = parse_query(move filter, move vars)?
-    let root: NodeId = ast.root
-    let res: buf<Value> = provide { TestHost } { eval(mut ast, root, .Null)? }
+    let ast = parse_query(move filter, move vars)?
+    let root = ast.root
+    let res = provide { TestHost } { eval(mut ast, root, .Null)? }
     assert res.len() == 1 && to_json_text(res.get(0)) == want
 }
 
@@ -326,8 +326,8 @@ priv const EQ: [(str, str, str); 6] = [
 test "value_eq is reflexive and last-wins on duplicate keys" {
     check_eval(EQ)?
     // Exercise indexed ObjAccum path (>= OBJ_MAP_THRESHOLD) with duplicate keys.
-    let big_a: str = "{\"k0\":999"
-    let big_b: str = "{"
+    let big_a = "{\"k0\":999"
+    let big_b = "{"
     for i in 0..40 {
         big_a.push(",\"k$i\":$i")
         if i > 0 { big_b.push(",") }
@@ -335,8 +335,8 @@ test "value_eq is reflexive and last-wins on duplicate keys" {
     }
     big_a.push("}")
     big_b.push("}")
-    let va: Value = decode_strict_str(big_a)?
-    let vb: Value = decode_strict_str(big_b)?
+    let va = decode_strict_str(big_a)?
+    let vb = decode_strict_str(big_b)?
     assert value_eq(va, va)
     assert value_eq(va, vb)
     assert value_eq(vb, va)
@@ -372,7 +372,9 @@ priv const ARITH: [(str, str, str); 11] = [
     (". - [9007199254740992,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", "[9007199254740992,9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", "[9007199254740993]"),
     (". - ([9007199254740992 + 0] + [range(16)])", "[9007199254740992,9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]", "[]"),
     (".[-9223372036854775808]", "[1,2,3]", "null"), (".[-9223372036854775808:]", "[1,2,3]", "[1,2,3]"),
-    (".[:9223372036854775808]", "[1,2,3]", "[1,2,3]"), ("10 / . * 3", "5", "6"),
+    (".[:9223372036854775808]", "[1,2,3]", "[1,2,3]"),
+    // GitHub issue #241: * / % associate left to right.
+    ("10 / . * 3", "5", "6"),
 ]
 priv const ARITH_NULL: [(str, str); 34] = [
     ("1 + 2 * 3, (1 + 2) * 3, 7 % 3, 7 / 2, -7 % 3, -7 / 2", "7\n9\n1\n3.5\n-1\n-3.5"),
@@ -389,6 +391,7 @@ priv const ARITH_NULL: [(str, str); 34] = [
     ("([range(20)] + [1.5]) | contains([range(16)] + [1.5])", "true"), ("-(-3)", "3"), ("-(-3.5)", "3.5"),
     ("(-3 | length)", "3"), ("(-3.7 | length)", "3.7"), ("-(-7) % 3", "1"), ("-9223372036854775808 % -1", "0"),
     ("\"\" * 1e20", "\"\""), ("\"x\" * -1", "null"), ("\"x\" * 0", "\"\""), ("\"ab\" * 2", "\"abab\""),
+    // GitHub issue #241: * / % associate left to right.
     ("16/4/2", "2"), ("7 % 4 * 2", "6"), ("6 / 3 * 2", "4"), ("6 * 3 / 2", "9"), ("12 / 2 % 4", "2"),
     ("12 % 5 / 2", "1"), ("6 / -3 / 2", "-1"), ("6 * -3 / 2", "-9"), ("-6 / 3 * 2", "-4"), ("24 % 7 * 2", "6"),
 ]
@@ -397,7 +400,7 @@ test "arithmetic, precedence, wide arrays and 2^53 boundary match jq" {
     check_null(ARITH_NULL)?
 }
 
-/// Written numbers keep their digits; exponents follow decNumber's 999999999 cap, and jq 1.8 prints a negated zero literal as 0 (jq 1.7 printed -0).
+/// Written numbers keep their digits; exponents follow decNumber's 999999999 cap and subnormal rounding.
 priv const NUMFMT: [(str, str, str); 48] = [
     (".", "1.10", "1.10"), (".", "3.000", "3.000"), (".", "-0", "-0"), (".", "1e2", "1E+2"),
     (".", "1.10e2", "110"), (".", "1.2300e-5", "0.000012300"), (".", "1e400", "1E+400"),
@@ -433,6 +436,7 @@ priv const DEC: [(str, str, str); 11] = [
 ]
 priv const DEC_NULL: [(str, str); 34] = [
     ("9007199254740993 == 9007199254740992", "false"), ("01", "1"), ("00", "0"), ("01.5", "1.5"),
+    // jq 1.8 prints a negated zero query literal as 0 (jq 1.7 printed -0).
     ("00.0", "0.0"), ("-00", "0"), ("9007199254740992 == 9007199254740993.0", "false"),
     ("1e309 == 1e310", "false"), ("1e-400 == 0", "false"),
     ("1.00000000000000001 == 1.00000000000000002", "false"), ("1e309 == 1e308 * 2", "true"),
@@ -440,8 +444,9 @@ priv const DEC_NULL: [(str, str); 34] = [
     ("5e-1147483647 == 1e-1147483646", "true"), ("1e-1147483647 == 0", "true"), ("-1e-400 < 0", "true"),
     ("-1e-400 == 0", "false"), ("-1e-400 < 1e-400", "true"), ("-1e-1147483647 == 0", "true"),
     ("-1e-1147483647 < 0", "false"), ("-5e-1147483647 < 0", "true"),
-    // GitHub issue #241: * / % associate left to right and unary minus binds tighter than * / % (jq 1.8).
-    ("-5e-1147483647 == -1e-1147483646", "true"), ("6 / -3 * 2", "-4"), ("6 / -(3 * 2)", "-1"),
+    ("-5e-1147483647 == -1e-1147483646", "true"),
+    // Unary minus binds tighter than * / % (jq 1.8).
+    ("6 / -3 * 2", "-4"), ("6 / -(3 * 2)", "-1"),
     ("6 / -3 % 2", "0"), ("(-1e30) % 3", "-2"), ("(-9223372036854775808) % 2", "0"),
     ("(-9223372036854775808) % 3", "-2"), ("(-9223372036854775808) % -1", "0"), ("(1e309 - 1e309) % 1", "null"),
     ("(1e309 - 1e309) % 1 | type", "\"number\""), ("(1e309 - 1e309) == (1e309 - 1e309)", "false"),
@@ -527,12 +532,12 @@ priv const QSTR_SURR_BAD: [str; 9] = [
 ]
 test "query string surrogates and escape offsets match jq" {
     check_null(QSTR_SURR)?
-    let s_bad: str = "\"\\uD800\\u123é\""
-    let end_bad: u64 = escape_run_end(s_bad, 1)
+    let s_bad = "\"\\uD800\\u123é\""
+    let end_bad = escape_run_end(s_bad, 1)
     assert end_bad == 13
-    let p_bad: Parser = parser(s_bad.clone(), [])
+    let p_bad = parser(s_bad.clone(), [])
     p_bad.at = 3
-    let out_bad: str = ""
+    let out_bad = ""
     let rejected_bad = try {
         p_bad.push_escape_bounded('u', end_bad, mut out_bad)?
         false
@@ -540,12 +545,12 @@ test "query string surrogates and escape offsets match jq" {
         Fault { .. } => true,
     }
     assert rejected_bad
-    let s_ok: str = "\"\\uD800\\uDC00\\u123é\""
-    let end_ok: u64 = escape_run_end(s_ok, 1)
+    let s_ok = "\"\\uD800\\uDC00\\u123é\""
+    let end_ok = escape_run_end(s_ok, 1)
     assert end_ok == 19
-    let p_ok: Parser = parser(s_ok.clone(), [])
+    let p_ok = parser(s_ok.clone(), [])
     p_ok.at = 3
-    let out_ok: str = ""
+    let out_ok = ""
     p_ok.push_escape_bounded('u', end_ok, mut out_ok)?
     assert out_ok == "\u{10000}"
     provide { std.sys.MemFs } {
@@ -565,7 +570,7 @@ test "query string surrogates and escape offsets match jq" {
 }
 
 test "flat chains over 64 items compile and deep nesting is refused" {
-    let arr: str = "["
+    let arr = "["
     for i in 1..201 {
         if i > 1 { arr.push(",") }
         arr.push(u64_text(i))
@@ -574,7 +579,7 @@ test "flat chains over 64 items compile and deep nesting is refused" {
     assert run_filter(arr.concat(" | length"), "null", true)? == "200"
     assert run_filter(wrap_query("", "1", " + 1", 119), "null", true)? == "120"
     assert run_filter(wrap_query("", ".", " | . + 1", 100), "0", true)? == "100"
-    let if_q: str = "if . == 0 then 0"
+    let if_q = "if . == 0 then 0"
     for i in 1..80 {
         if_q.push(" elif . == ")
         if_q.push(u64_text(i))
@@ -800,7 +805,7 @@ test "del(path), dynamic keys, overlapping paths and slices match jq" {
     check_null(DEL_NULL)?
 }
 
-/// GitHub issue #253: every binding form is a valid path lvalue, including value parameters and as-bound variables.
+/// GitHub issue #253: bindings work inside path expressions targeting the input (filter parameters like `def at(k)` and `as`-bound indices like `.[$k]`).
 priv const LVAL: [(str, str, str); 11] = [
     ("def x: .[1,2]; x=10", "[0,1,2]", "[0,10,10]"),
     ("def inc(x): x |= .+1; inc(.[].a)", "[{\"a\":1,\"b\":2}]", "[{\"a\":2,\"b\":2}]"),
@@ -887,15 +892,17 @@ priv const RE_EMPTY: [(str, str, str); 26] = [
     ("[[scan(\"a*\")], gsub(\"a*\"; \"X\"), [match(\"a*\"; \"g\") | .offset]]", "\"caféa\"", "[[\"\",\"a\",\"\",\"\",\"\",\"a\",\"\"],\"XcXXfXéXXX\",[0,1,2,3,4,4,5]]"),
     ("[[scan(\"(a)?\")], [scan(\"()(a)?\")], [capture(\"(?<x>a)?\"; \"g\")], gsub(\"(?<x>a)?\"; \"[\\(.x // \"N\")]\")]", "\"é\"", "[[[null],[null],[null]],[[\"\",null],[\"\",null],[\"\",null]],[{\"x\":null},{\"x\":null},{\"x\":null}],\"[N]é[N][N]\"]"),
     ("match(\"(?=(ab))(z)?\")", "\"ab\"", "{\"offset\":0,\"length\":0,\"string\":\"\",\"captures\":[{\"offset\":0,\"string\":\"\",\"length\":0,\"name\":null},{\"offset\":-1,\"string\":null,\"length\":0,\"name\":null}]}"),
+    // Unanchored empty branch in ^-alternation echoes like jq 1.8.2; positive lookahead, ^, \A and ASCII (?<=a) do not.
     ("[[match(\"^|\"; \"g\") | .offset], [match(\"(?=é)\"; \"g\") | .offset], [match(\"^\"; \"g\") | .offset], [match(\"\\\\A\"; \"g\") | .offset]]", "\"éé\"", "[[0,1,1,2,2],[0,1],[0],[0]]"),
     ("[match(\"(?<=a)\"; \"g\") | .offset]", "\"aé\"", "[1]"),
+    // Multi-byte (?<=é) echoes twice at offset 2 (trailing XX in gsub) under jq 1.8.2's 1-byte advance.
     ("[match(\"(?<=é)\"; \"g\") | [.offset, .length, .string]]", "\"éé\"", "[[1,0,\"\"],[2,0,\"\"],[2,0,\"\"]]"),
     ("gsub(\"(?<=é)\"; \"X\")", "\"abcéé\"", "\"abcéXéXX\""),
+    // jq 1.8 streams split/splits flag arguments independently.
     ("[[splits(\"a\"; \"i\", \"\")], [split(\"a\"; \"i\", \"\")], first(splits(\"a\"; \"i\", \"bad\")), first(split(\"a\"; \"i\", \"bad\"))]", "\"éAé\"", "[[\"é\",\"é\",\"éAé\"],[[\"é\",\"é\"],[\"éAé\"]],\"é\",[\"é\",\"é\"]]"),
 ]
 test "regex global matching, empty-match UTF-8 advance and n flag match jq" { check_eval(RE_EMPTY)? }
 
-/// Unanchored empty branches in ^-alternation echo like jq 1.8.2 (lookahead/lookbehind and anchors do not), and jq 1.8 streams split/splits flags independently.
 priv const RE_SUB: [(str, str, str); 39] = [
     ("\"aaaa\" | sub(\"a\";\"b\";\"g\")", "null", "\"bbbb\""),
     ("\"aaaa\" | gsub(\"A\";\"b\";\"i\")", "null", "\"bbbb\""),
