@@ -652,9 +652,15 @@ priv fn IndexCursor.pop_top(mut c: IndexCursor, top: u64) fails { Error } {
     }
 }
 
+/// Steps a fresh reverse cursor to the next smaller entry index, mirroring
+/// `IndexCursor.next`. On the initial descent from the root (`frames.len() == 0`),
+/// enables `c.has_seek` so `descend_upper` positions at the plan's upper bound;
+/// callers must pass a fresh cursor opened with `seek = .None` (ignores
+/// `c.exhausted` and `c.seek_mode`).
 priv fn IndexCursor.prev(mut c: IndexCursor, mut p: Pager, plan: IndexPlan, lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     loop {
         if c.next_page is .Some(pgno) {
+            if c.frames.len() == 0 { c.has_seek = true }
             descend_upper(mut c, mut p, pgno, plan, lits, c.has_seek)?
         }
         let n = c.frames.len()
@@ -752,15 +758,14 @@ priv fn descend_upper(mut c: IndexCursor, mut p: Pager, pgno: u32, plan: IndexPl
 priv fn index_rowids_rev(mut p: Pager, plan: IndexPlan, lits: [u8], cap: u64, mut rowids: Vec<i64>) needs { std.sys.Fs } fails { Error } {
     if has_second_phase(plan) { fail Error.Unsupported }
     let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .None)
-    c.has_seek = true
     let slots: Vec<u64> = []
     let target: Vec<OwnedVal> = []
     while rowids.len() < cap {
         let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
         let (ord, rowid) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
         if ord is .Less { break }
-        if ord is .Greater { fail Error.Corrupt }
-        let .Some(id) = rowid else { fail Error.Corrupt }
+        if ord is .Greater { fail .Corrupt }
+        let .Some(id) = rowid else { fail .Corrupt }
         rowids.push(id)
     }
 }
@@ -805,7 +810,7 @@ priv fn clustered_cell_order(mut p: Pager, page: [u8], cell: IndexCell, plan: In
     if cell.local == cell.total {
         return clustered_order(head, plan, lits)?
     }
-    if cell.total > reachable_pages(p) * usable(p) { fail Error.Corrupt }
+    if cell.total > reachable_pages(p) * usable(p) { fail .Corrupt }
     let cmp_cols: u64 = access_cols(plan.access)
     if local_key_prefix_len(head, cell.total, cmp_cols)? is .Some(need) {
         return clustered_order_prefix(head[0..need], cell.total, plan, lits)?
@@ -818,7 +823,6 @@ priv fn scan_clustered_rev(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan,
     if has_second_phase(plan) { fail Error.Unsupported }
     let lits: [u8] = q.lits.view_of()
     let c: IndexCursor = IndexCursor.open(p, plan.root, .None)
-    c.has_seek = true
     let b: ScanBuffers = scan_buffers(p)
     while acc.seen < cap && !acc.stopped {
         let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
@@ -925,9 +929,11 @@ priv fn PrimaryHit.locator(h: PrimaryHit) -> u64 {
     (h.page.to_u64() << 32) | h.cell.payload_off
 }
 
-priv fn record_primary_hit(mut seen: std.SecureMap<u64, u8>, loc: u64) fails { Error } {
-    let before = seen.len()
-    if seen.put(loc, 1u8) < before { fail Error.Corrupt }
+priv fn check_trimmed_hit(mut seen: std.SecureMap<u64, u8>, trim: Option<u64>, hit: PrimaryHit) fails { Error } {
+    if trim is .Some(lim) && lim > 1 {
+        let before = seen.len()
+        if seen.put(hit.locator(), 1u8) < before { fail .Corrupt }
+    }
 }
 
 // A primary b-tree has data on interior pages too. On equality use that
@@ -995,27 +1001,27 @@ priv fn index_locator(slots: [u64], payload: [u8], rec: Rec, mut target: Vec<Own
 }
 
 priv fn scan_primary_secondary_rev(mut p: Pager, q: Query, t: TableRef, plan: IndexPlan,
-                              primary: Vec<IndexKey>, slots: Vec<u64>, cap: u64,
+                              primary: Vec<IndexKey>, slots: Vec<u64>, trim: Option<u64>,
                               mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
     if has_second_phase(plan) { fail Error.Unsupported }
+    let cap: u64 = trim ?? std.u64.MAX
     let lits: [u8] = q.lits.view_of()
     let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .None)
-    c.has_seek = true
     let b: ScanBuffers = scan_buffers(p)
-    let target: Vec<OwnedVal> = []
     let seen: std.SecureMap<u64, u8> = std.SecureMap.with_key<u64, u8>(acc.buckets.index.hash_key)
+    let target: Vec<OwnedVal> = []
     let hits = 0u64
     while hits < cap && !acc.stopped {
         let .Some(idx) = c.prev(mut p, plan, lits)? else { break }
         let (ord, _) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
         if ord is .Less { break }
-        if ord is .Greater { fail Error.Corrupt }
+        if ord is .Greater { fail .Corrupt }
         hits += 1
         let hit = primary_hit_at(mut p, t, primary, target, mut b)?
-        if cap > 1 { record_primary_hit(mut seen, hit.locator())? }
+        check_trimmed_hit(mut seen, trim, hit)?
         emit_record(mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
     }
-    if hits == cap && acc.seen < hits { fail Error.Corrupt }
+    if trim is .Some(lim) && hits == lim && acc.seen < hits { fail .Corrupt }
     index_plan(plan)
 }
 
@@ -1031,19 +1037,15 @@ priv fn scan_secondary(mut p: Pager, q: Query, t: TableRef, s: Schema, plan: Ind
     if !k.ordered { fail Error.Unsupported }
     let primary = k.terms.clone()
     let slots = locator_slots(ix.layout.keys, primary)?
-    // Bound trimmed secondary scans identically to `probe_physical_index` so
-    // `seen` duplicate-locator tracking stays within `probe_budget` / `MAX_INDEX_IDS`.
-    let base_cap: u64 = if q.sources.len() == 1 && q.sources[0].hint is .Force {
-        MAX_INDEX_IDS
-    } else {
-        probe_budget(p)
-    }
-    let trim: Option<u64> = match trim_index_order(s, q, t, plan, base_cap) {
+    // Keep the planner's unbounded order proof (and reverse traversal direction)
+    // independent of the `MAX_INDEX_IDS` cap on early truncation and `seen` tracking.
+    let trim: Option<u64> = match trim_index_order(s, q, t, plan, std.u64.MAX) {
         .Some((limit, reverse)) => {
+            let bounded: Option<u64> = if limit <= MAX_INDEX_IDS { .Some(limit) } else { .None }
             if reverse {
-                return scan_primary_secondary_rev(mut p, q, t, plan, primary, slots, limit, mut acc, mut out)?
+                return scan_primary_secondary_rev(mut p, q, t, plan, primary, slots, bounded, mut acc, mut out)?
             }
-            .Some(limit)
+            bounded
         }
         .None => .None,
     }
@@ -1065,13 +1067,13 @@ priv fn scan_secondary(mut p: Pager, q: Query, t: TableRef, s: Schema, plan: Ind
             }
             break
         }
-        if ord is .Less { fail Error.Corrupt }
+        if ord is .Less { fail .Corrupt }
         hits += 1
         let hit = primary_hit_at(mut p, t, primary, target, mut b)?
-        if trim is .Some(lim) && lim > 1 { record_primary_hit(mut seen, hit.locator())? }
+        check_trimmed_hit(mut seen, trim, hit)?
         emit_record(mut p, q, t, b.page.view_range(0, usable(p)), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
     }
-    if trim is .Some(lim) && hits == lim && acc.seen < hits { fail Error.Corrupt }
+    if trim is .Some(lim) && hits == lim && acc.seen < hits { fail .Corrupt }
     index_plan(plan)
 }
 

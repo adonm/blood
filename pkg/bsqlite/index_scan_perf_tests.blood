@@ -1217,12 +1217,16 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
             let ro = Database.open("/isp_wr_dup.db")?
             defer Database.close(move ro)
             assert isp_query_tsv(mut ro, "SELECT id FROM td NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 2")?.0 == "2\n1\n"
+            assert isp_query_tsv(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 1")?.0 == "1\n"
+            assert probe_budget(ro.session.pager) == INDEX_PROBE_CAP && INDEX_PROBE_CAP == 256
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b ASC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 1 OFFSET 1")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b ASC LIMIT 1 OFFSET 1")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 257")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 257")
         }
 
         // Collation-equivalent duplicate PKs ('abc' vs 'ABC' under NOCASE) resolve to the same cell.
@@ -1242,6 +1246,7 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
         {
             let ro = Database.open("/isp_wr_dup_nc.db")?
             defer Database.close(move ro)
+            assert isp_query_tsv(mut ro, "SELECT id FROM tn WHERE a = 1 ORDER BY b DESC LIMIT 1")?.0 == "abc\n"
             assert isp_is_corrupt(mut ro, "SELECT id FROM tn WHERE a = 1 ORDER BY b DESC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM tn WHERE a = 1 ORDER BY b ASC LIMIT 2")
         }
@@ -1264,8 +1269,46 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
         {
             let ro = Database.open("/isp_wr_stale.db")?
             defer Database.close(move ro)
+            assert isp_query_tsv(mut ro, "SELECT id FROM ts INDEXED BY ixs WHERE a = 'k001' ORDER BY b DESC")?.0 == "2\n"
             assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b ASC LIMIT 2")
+        }
+
+        // Over-probe_budget DESC scan preserves reverse traversal (wide losing rows vs empty winners),
+        // and LIMIT > MAX_INDEX_IDS stays in reverse without early truncation or unbounded seen tracking.
+        {
+            let w = Database.open_writer("/isp_wr_over_budget.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=4096; CREATE TABLE tw(id INT PRIMARY KEY, a INT, b INT, pad TEXT) WITHOUT ROWID; CREATE INDEX ixw ON tw(a, b); BEGIN;")?
+            let wide: Vec<u8> = Vec.filled(8192, 0x77u8)
+            for i in 1i64..41i64 {
+                ix_exec_param(mut w, "INSERT INTO tw VALUES(?1, 1, ?1, ?2)", [.Int(i), .Text(wide.clone())])?
+            }
+            for i in 101i64..401i64 {
+                ix_exec_param(mut w, "INSERT INTO tw VALUES(?1, 1, ?1, '')", [.Int(i)])?
+            }
+            let _ = w.exec("COMMIT")?
+        }
+        {
+            let ro_desc = Database.open("/isp_wr_over_budget.db")?
+            defer Database.close(move ro_desc)
+            assert probe_budget(ro_desc.session.pager) == INDEX_PROBE_CAP
+            let rd0 = ro_desc.session.pager.requests
+            let (got_desc, plan_desc) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw WHERE a = 1 ORDER BY b DESC LIMIT 300")?
+            let req_desc = ro_desc.session.pager.requests - rd0
+            let (want_desc, _) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 300")?
+            assert got_desc == want_desc && plan_desc is .IndexEq
+
+            let (got_big, plan_big) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw WHERE a = 1 ORDER BY b DESC LIMIT 1048577")?
+            let (want_big, _) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 1048577")?
+            assert got_big == want_big && plan_big is .IndexEq
+
+            let ro_ref = Database.open("/isp_wr_over_budget.db")?
+            defer Database.close(move ro_ref)
+            let rr0 = ro_ref.session.pager.requests
+            let _ = isp_query_tsv(mut ro_ref, "SELECT id, pad FROM tw WHERE a = 1 ORDER BY b ASC LIMIT 300")?
+            let req_asc = ro_ref.session.pager.requests - rr0
+            assert req_desc + 40 < req_asc
         }
     }
 }
