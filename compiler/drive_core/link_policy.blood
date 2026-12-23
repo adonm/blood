@@ -958,7 +958,7 @@ pub fn link_flags_for(purpose: EmitPurpose, flavor: LinkFlavor, no_relr: bool) -
 /// The `ld` this box hands clang for an ELF link: newest versioned `lld-<ver>` (`23`..`16`)
 /// first, then `lld`, an explicit path when `ld.lld` sits outside `PATH` (e.g. Homebrew keg-only
 /// `lld@<ver>` or `/usr/lib/llvm-<ver>/bin`), and `Absent` when none is installed.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub enum LinkLld { Absent, Lld, Versioned { ver: u64 }, At { path: str } }
 
 /// The first LLVM whose `ld.lld` LTO backend lowers x86 TLSDESC: 16 and 17 reject

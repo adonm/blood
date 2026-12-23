@@ -1618,7 +1618,6 @@ test "drive_core: newest_versioned_clang and resolve_elf_lld match across >=8 un
             std.os.mkdir_all(d)?
             dirs.push(d)
         }
-        // Duplicate d2, add a missing dir, place clang-18/ld.lld-18 in d1 and clang-21/ld.lld-21 in d8.
         let p_c18 = "${dirs[1]}/clang-18"
         let p_c21 = "${dirs[8]}/clang-21"
         let p_l18 = "${dirs[1]}/ld.lld-18"
@@ -1627,95 +1626,183 @@ test "drive_core: newest_versioned_clang and resolve_elf_lld match across >=8 un
         for f in [p_c18, p_c21.clone(), p_l18, p_l21] { ltt_write_file(f, "#!/bin/sh\nexit 0\n", true)? }
         ltt_write_file(p_l22_nx, "not exec", false)?
         let path_env = "${std.text.join(dirs, ":")}:${dirs[2]}:$dir/absent"
-        assert newest_versioned_clang(path_env) == Option.Some("clang-21")
-        assert resolve_elf_lld_for(path_env, [], [], [], PathStyle.Posix) == LinkLld.Versioned { ver: 21u64 }
-        // Making ld.lld-22 executable wins immediately without stale cache (and custom PATH never hits user cache).
+        assert newest_versioned_clang(path_env) == .Some("clang-21")
+        assert resolve_elf_lld_for(path_env, [], [], [], .Posix) == .Versioned { ver: 21u64 }
         ltt_write_file(p_l22_nx, "#!/bin/sh\nexit 0\n", true)?
-        assert resolve_elf_lld_for(path_env, [], [], [], PathStyle.Posix) == LinkLld.Versioned { ver: 22u64 }
-        // std_dirs ld.lld-23 short-circuits before PATH; keg23 beats PATH ld.lld-22; corrupt cache file is ignored.
+        assert resolve_elf_lld_for(path_env, [], [], [], .Posix) == .Versioned { ver: 22u64 }
         let std_d = "$dir/std"
         let keg23 = "$dir/keg23"
         std.os.mkdir_all(std_d)?
         std.os.mkdir_all(keg23)?
         ltt_write_file("$keg23/ld.lld", "#!/bin/sh\nexit 0\n", true)?
-        assert resolve_elf_lld_for(path_env, [], [keg23.clone()], [], PathStyle.Posix) == LinkLld.At { path: "$keg23/ld.lld" }
+        assert resolve_elf_lld_for(path_env, [], [keg23.clone()], [], .Posix) == .At { path: "$keg23/ld.lld" }
         ltt_write_file("$std_d/ld.lld-23", "#!/bin/sh\nexit 0\n", true)?
-        assert resolve_elf_lld_for(path_env, [std_d.clone()], [keg23.clone()], [], PathStyle.Posix) == LinkLld.Versioned { ver: 23u64 }
+        assert resolve_elf_lld_for(path_env, [std_d.clone()], [keg23.clone()], [], .Posix) == .Versioned { ver: 23u64 }
         let cache = "$dir/cache"
         std.os.mkdir_all("$cache/derived")?
         ltt_write_file("$cache/derived/$PATH_TOOLS_CACHE", "corrupt", false)?
-        let (cc_r, lld_r) = path_tools_resolve_with_cache(cache, path_env, PathStyle.Posix, [], [], [])
-        assert cc_r == Option.Some("clang-21") && lld_r == LinkLld.Versioned { ver: 22u64 }
-        // Direct `path_tools_cache_valid` checks: rejects PATH mismatch, missing winning exe,
-        // forged/empty exec fields, forged/missing stamp lists, off-PATH tools, and changed skipped file.
-        let uniq_p = path_unique_dirs(path_env, PathStyle.Posix)
+        let (cc_r, lld_r) = path_tools_resolve_with_cache(cache, path_env, .Posix, [], [], [])
+        assert cc_r == .Some("clang-21") && lld_r == .Versioned { ver: 22u64 }
+        // Direct `path_tools_cache_valid` checks: rejects PATH mismatch, missing/empty exec fields,
+        // forged stamp lists, off-PATH tools, off-dir or over-cap skipped entries, and changed skipped file.
+        let uniq_p = path_unique_dirs(path_env, .Posix)
         let valid_stamps: Vec<PathEntryStamp> = [PathEntryStamp { path: d.clone(), kind: path_stat_follow(d) } for d in uniq_p]
         let good = PathToolsCache {
             path_env: path_env.clone(), style_win: false, stamps: valid_stamps, skipped: [],
-            clang_newest: Option.Some("clang-21"), clang_exec: p_c21.clone(),
-            lld_tag: 2u8, lld_ver: 22u64, lld_at: "", lld_exec: p_l22_nx.clone(),
+            clang_newest: .Some("clang-21"), clang_exec: p_c21.clone(),
+            lld: .Versioned { ver: 22u64 }, lld_exec: p_l22_nx.clone(),
         }
-        assert path_tools_cache_valid(good.clone(), path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(good.clone(), "/other", PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { clang_exec: "$dir/gone-clang", ..good.clone() }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { clang_exec: "", ..good.clone() }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { lld_exec: "", ..good.clone() }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { stamps: [], ..good.clone() }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { clang_newest: Option.Some("/tmp/evil-clang"), clang_exec: p_c21.clone(), ..good.clone() }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { lld_tag: 3u8, lld_ver: 0u64, lld_at: "$dir/evil-lld", lld_exec: "", ..good.clone() }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { lld_tag: 3u8, lld_ver: 0u64, lld_at: "$dir/evil-lld", lld_exec: p_l22_nx.clone(), ..good.clone() }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        assert !path_tools_cache_valid(PathToolsCache { skipped: [PathEntryStamp { path: p_l22_nx.clone(), kind: PathStatKind.Absent }], ..good }, path_env, PathStyle.Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
-        // Custom PATH never enables the ambient user cache, and relative cache roots are rejected.
+        assert path_tools_cache_valid(good.clone(), path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(good.clone(), "/other", .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { clang_exec: "$dir/gone-clang", ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { clang_exec: "", ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { lld_exec: "", ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { stamps: [], ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { clang_newest: .Some("/tmp/evil-clang"), clang_exec: p_c21.clone(), ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { lld: .At { path: "$dir/evil-lld" }, lld_exec: "", ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { lld: .At { path: "$dir/evil-lld" }, lld_exec: p_l22_nx.clone(), ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { skipped: [PathEntryStamp { path: "/etc/passwd", kind: path_stat_follow("/etc/passwd") }], ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { skipped: [PathEntryStamp { path: "${dirs[0]}/not-a-tool", kind: .Absent }], ..good.clone() }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        assert !path_tools_cache_valid(PathToolsCache { skipped: [PathEntryStamp { path: p_l22_nx.clone(), kind: .Absent }], ..good }, path_env, .Posix, uniq_p.view_of(), uniq_p.view_of(), [], [], [])
+        // Case-insensitive LLD entry parsing & Windows stem handling.
+        assert lld_entry_version("ld.lld-21", .Posix) == .Some(21u64)
+        assert lld_entry_version("LD.LLD-21", .Posix) == .Some(21u64)
+        assert lld_entry_version("LD.LLD.EXE", .Windows) == .Some(0u64)
+        assert lld_entry_version("LD.LLD-22.exe", .Windows) == .Some(22u64)
+        // Custom PATH and relative cache roots never enable or open the cache.
         assert !path_tools_cache_enabled(path_env)
-        assert !path_tools_cache_dir_trusted("./.cache/blood/toolchain", PathStyle.Posix)
-        assert !path_tools_cache_dir_trusted(".\\.cache\\blood\\toolchain", PathStyle.Windows)
+        if path_tools_open_derived_dir("./.cache/blood/toolchain", .Posix, .ReadOnly) is .Some(d) { std.os.DirFd.close_quiet(move d); assert false }
+        if path_tools_open_derived_dir(".\\.cache\\blood\\toolchain", .Windows, .ReadOnly) is .Some(d) { std.os.DirFd.close_quiet(move d); assert false }
     }
 }
 
-test "drive_core: path tools cache handles search-only dirs, keg23 precedence, dangling symlinks, and Windows case" {
-    assert lld_entry_version("LD.LLD-23.EXE", PathStyle.Windows) == Option.Some(23u64)
-    assert lld_entry_version("Ld.Lld.Exe", PathStyle.Windows) == Option.Some(0u64)
-    assert lld_entry_version("LD.LLD-19", PathStyle.Windows) == Option.Some(19u64)
-    assert lld_entry_version("LD.LLD-23", PathStyle.Posix) == Option<u64>.None
+test "drive_core: path tools cache handles keg23 precedence, dangling symlinks, 0700 creation, and DirFd trust" {
     if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
     provide { std.os.Libc } {
-        let dir = scratch_work_dir("path-tools-edge")?
+        let dir = scratch_work_dir("path-tools-cache")?
         defer { std.os.remove_all(dir) ?? () }
-        let future = (std.i64.MAX, 0i64)
+        let future = (9_000_000_000i64, 0i64)
         let dirs: Vec<str> = []
         for i in 0u64..8u64 {
-            let d = "$dir/d$i"
+            let d = "$dir/p$i"
             std.os.mkdir_all(d)?
             dirs.push(d)
         }
         let path_env = std.text.join(dirs, ":")
 
-        // 1. Keg-23 winning tracks a non-executable `PATH/ld.lld-23` so `chmod +x` invalidates the cache.
+        // 1. Keg-23 winning tracks a non-executable `PATH/ld.lld-23` so `chmod +x` invalidates the cache,
+        //    and newly created cache dirs get `0o700` (surviving `umask 0002`). Trailing slash works too.
         let keg23 = "$dir/keg23"
         std.os.mkdir_all(keg23)?
         ltt_write_file("$keg23/ld.lld", "#!/bin/sh\nexit 0\n", true)?
         let p_l23_nx = "${dirs[0]}/ld.lld-23"
         ltt_write_file(p_l23_nx, "not exec", false)?
         let c1 = "$dir/c1"
-        let (_, r1) = path_tools_resolve_at(c1, path_env, PathStyle.Posix, [], [keg23.clone()], [], future)
-        assert r1 == LinkLld.At { path: "$keg23/ld.lld" }
-        let c1_file = "$c1/derived/$PATH_TOOLS_CACHE"
-        assert toolchain_cache_read<PathToolsCache>(c1_file) is Option.Some(_)
+        let (_, r1) = path_tools_resolve_at("$c1/", path_env, .Posix, [], [keg23.clone()], [], future)
+        assert r1 == .At { path: "$keg23/ld.lld" }
+        let c1_st = std.os.lstat("$c1/derived")?
+        assert (std.sys.stat_mode(c1_st) & 0o777u16) == 0o700u16
+        assert path_tools_cache_read_at(c1, .Posix) is .Some(_)
         ltt_write_file(p_l23_nx, "#!/bin/sh\nexit 0\n", true)?
-        let (_, r1b) = path_tools_resolve_at(c1, path_env, PathStyle.Posix, [], [keg23.clone()], [], future)
-        assert r1b == LinkLld.Versioned { ver: 23u64 }
+        let (_, r1b) = path_tools_resolve_at(c1, path_env, .Posix, [], [keg23.clone()], [], future)
+        assert r1b == .Versioned { ver: 23u64 }
 
-        // 2. Dangling higher-precedence symlink in `std_dirs` suppresses caching (so creating its target cannot stale-hit).
+        // 2. Dangling higher-precedence symlink in `std_dirs` suppresses caching.
         let std_d = "$dir/std"
         std.os.mkdir_all(std_d)?
-        let dangle = "$std_d/ld.lld-23"
-        std.os.symlink("$dir/missing-target", dangle)?
+        std.os.symlink("$dir/missing-target", "$std_d/ld.lld-23")?
         let c2 = "$dir/c2"
-        let (_, r2) = path_tools_resolve_at(c2, "", PathStyle.Posix, [std_d.clone()], [keg23.clone()], [], future)
-        assert r2 == LinkLld.At { path: "$keg23/ld.lld" }
-        assert toolchain_cache_read<PathToolsCache>("$c2/derived/$PATH_TOOLS_CACHE") is Option.None
+        let (_, r2) = path_tools_resolve_at(c2, "", .Posix, [std_d], [keg23], [], future)
+        assert r2 == .At { path: "$dir/keg23/ld.lld" }
+        assert path_tools_cache_read_at(c2, .Posix) is .None
 
-        // 3. Search-only (`0111`) directory still resolves `ld.lld-21` via direct probe and suppresses cache write.
+        // 3. Forged cache entries, symlinked cache files, and group/world-writable dirs are ignored.
+        let c4 = "$dir/c4"
+        let forged = PathToolsCache {
+            path_env: path_env.clone(), style_win: false, stamps: [], skipped: [],
+            clang_newest: .Some("/tmp/pwn-clang"), clang_exec: "",
+            lld: .At { path: "/tmp/pwn-lld" }, lld_exec: "",
+        }
+        assert path_tools_cache_write_at(c4, .Posix, forged)
+        let (fc, fl) = path_tools_resolve_at(c4, path_env, .Posix, [], [], [], future)
+        assert fc is .None && fl == .Versioned { ver: 23u64 }
+        // Symlinked cache root (even with trailing slash) is refused.
+        let c_sym = "$dir/c_sym"
+        std.os.symlink(c4, c_sym)?
+        assert path_tools_cache_read_at("$c_sym/", .Posix) is .None
+        assert !path_tools_cache_write_at(c_sym, .Posix, PathToolsCache {
+            path_env: "", style_win: false, stamps: [], skipped: [],
+            clang_newest: .None, clang_exec: "", lld: .Absent, lld_exec: "",
+        })
+        // World-writable and group-writable `derived` dirs are rejected for both read and write.
+        let c5 = "$dir/c5"
+        let (_, _) = path_tools_resolve_at(c5, path_env, .Posix, [], [], [], future)
+        let c5_derived = "$c5/derived"
+        let c5_fd = std.os.open(c5_derived, std.os.O_RDONLY, 0u32)?
+        defer {
+            let _ = try std.os.fchmod(c5_fd.raw, 0o700u32)
+            std.os.close_quiet(move c5_fd)
+        }
+        std.os.fchmod(c5_fd.raw, 0o775u32)?
+        assert path_tools_cache_read_at(c5, .Posix) is .None
+        assert !path_tools_cache_write_at(c5, .Posix, PathToolsCache {
+            path_env: "", style_win: false, stamps: [], skipped: [],
+            clang_newest: .None, clang_exec: "", lld: .Absent, lld_exec: "",
+        })
+        std.os.fchmod(c5_fd.raw, 0o777u32)?
+        assert path_tools_cache_read_at(c5, .Posix) is .None
+        // Symlinked cache file inside a trusted dir is refused for read and write.
+        let c6 = "$dir/c6"
+        std.os.mkdir_all("$c6/derived")?
+        let c6_rfd = std.os.open(c6, std.os.O_RDONLY, 0u32)?
+        let _ = try std.os.fchmod(c6_rfd.raw, 0o700u32)
+        std.os.close_quiet(move c6_rfd)
+        let c6_dfd = std.os.open("$c6/derived", std.os.O_RDONLY, 0u32)?
+        let _ = try std.os.fchmod(c6_dfd.raw, 0o700u32)
+        std.os.close_quiet(move c6_dfd)
+        std.os.symlink("$c4/derived/$PATH_TOOLS_CACHE", "$c6/derived/$PATH_TOOLS_CACHE")?
+        assert path_tools_cache_read_at(c6, .Posix) is .None
+        assert !path_tools_cache_write_at(c6, .Posix, PathToolsCache {
+            path_env: "", style_win: false, stamps: [], skipped: [],
+            clang_newest: .None, clang_exec: "", lld: .Absent, lld_exec: "",
+        })
+        // FIFO at the cache path must return `.None` without blocking (`O_NONBLOCK`).
+        let c7 = "$dir/c7"
+        let c7_ok = path_tools_cache_write_at(c7, .Posix, PathToolsCache {
+            path_env: "", style_win: false, stamps: [], skipped: [],
+            clang_newest: .None, clang_exec: "", lld: .Absent, lld_exec: "",
+        })
+        assert c7_ok
+        let c7_file = "$c7/derived/$PATH_TOOLS_CACHE"
+        std.os.remove_all(c7_file)?
+        let fifo_made = provide { std.sys.SystemProcess } {
+            match (try std.sys.run_argvs([["mkfifo", c7_file.clone()]], 1u64)).ok() {
+                .Some(outs) => outs.len() == 1u64 && outs[0].status is .Code { code: 0 }
+                .None => false
+            }
+        }
+        if fifo_made {
+            assert path_tools_cache_read_at(c7, .Posix) is .None
+        }
+        // Over-cap `skipped` list is rejected.
+        let big_skip: Vec<PathEntryStamp> = []
+        for si in 0u64..(PATH_TOOLS_MAX_SKIPPED + 1u64) {
+            big_skip.push(PathEntryStamp { path: "${dirs[0]}/clang-$si", kind: .Absent })
+        }
+        let uniq_p2 = path_unique_dirs(path_env, .Posix)
+        let st2: Vec<PathEntryStamp> = [PathEntryStamp { path: d.clone(), kind: path_stat_follow(d) } for d in uniq_p2]
+        assert !path_tools_cache_valid(PathToolsCache {
+            path_env: path_env.clone(), style_win: false, stamps: st2, skipped: move big_skip,
+            clang_newest: .None, clang_exec: "", lld: .Absent, lld_exec: "",
+        }, path_env, .Posix, uniq_p2.view_of(), uniq_p2.view_of(), [], [], [])
+    }
+}
+
+test "drive_core: path tools cache falls back on search-only 0111 dir and skips writing" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("path-tools-0111")?
+        defer { std.os.remove_all(dir) ?? () }
         let sdirs: Vec<str> = []
         for i in 0u64..8u64 {
             let d = "$dir/s$i"
@@ -1726,42 +1813,18 @@ test "drive_core: path tools cache handles search-only dirs, keg23 precedence, d
         ltt_write_file("$sdir/ld.lld-21", "#!/bin/sh\nexit 0\n", true)?
         let dfd = std.os.open(sdir, std.os.O_RDONLY, 0u32)?
         defer {
-            let _ = try std.os.fchmod(dfd.raw, 493u32)
+            let _ = try std.os.fchmod(dfd.raw, 0o755u32)
             std.os.close_quiet(move dfd)
         }
-        std.os.fchmod(dfd.raw, 73u32)?
+        std.os.fchmod(dfd.raw, 0o111u32)?
+        // Root bypasses `0111` directory-read restrictions; keep this test isolated so the main
+        // cache tests above always run completely even under root.
         if (try std.os.list_dir(sdir)).is_ok() { return }
         let spath = std.text.join(sdirs, ":")
-        assert resolve_elf_lld_for(spath, [], [], [], PathStyle.Posix) == LinkLld.Versioned { ver: 21u64 }
+        assert resolve_elf_lld_for(spath, [], [], [], .Posix) == .Versioned { ver: 21u64 }
         let c3 = "$dir/c3"
-        let (_, r3) = path_tools_resolve_at(c3, spath, PathStyle.Posix, [], [], [], future)
-        assert r3 == LinkLld.Versioned { ver: 21u64 }
-        assert toolchain_cache_read<PathToolsCache>("$c3/derived/$PATH_TOOLS_CACHE") is Option.None
-
-        // 4. Forged cache entries (empty exec fields, empty stamps, arbitrary `lld_at` / `clang_newest`)
-        //    and symlinked or group/world-writable cache files are ignored by `path_tools_resolve_at`.
-        let c4 = "$dir/c4"
-        let c4_file = "$c4/derived/$PATH_TOOLS_CACHE"
-        std.os.mkdir_all("$c4/derived")?
-        let forged = PathToolsCache {
-            path_env: path_env.clone(), style_win: false, stamps: [], skipped: [],
-            clang_newest: Option.Some("/tmp/pwn-clang"), clang_exec: "",
-            lld_tag: 3u8, lld_ver: 0u64, lld_at: "/tmp/pwn-lld", lld_exec: "",
-        }
-        assert toolchain_cache_write<PathToolsCache>(c4_file.clone(), forged)
-        let (fc, fl) = path_tools_resolve_at(c4, path_env, PathStyle.Posix, [], [], [], future)
-        assert fc == Option<str>.None && fl == LinkLld.Versioned { ver: 23u64 }
-        // World-writable `derived` dir is untrusted on POSIX.
-        let c5 = "$dir/c5"
-        let c5_derived = "$c5/derived"
-        std.os.mkdir_all(c5_derived)?
-        let (_, _) = path_tools_resolve_at(c5, path_env, PathStyle.Posix, [], [], [], future)
-        let c5_fd = std.os.open(c5_derived, std.os.O_RDONLY, 0u32)?
-        defer {
-            let _ = try std.os.fchmod(c5_fd.raw, 493u32)
-            std.os.close_quiet(move c5_fd)
-        }
-        std.os.fchmod(c5_fd.raw, 511u32)?
-        assert !path_tools_cache_dir_trusted(c5, PathStyle.Posix)
+        let (_, r3) = path_tools_resolve_at(c3, spath, .Posix, [], [], [], (9_000_000_000i64, 0i64))
+        assert r3 == .Versioned { ver: 21u64 }
+        assert path_tools_cache_read_at(c3, .Posix) is .None
     }
 }

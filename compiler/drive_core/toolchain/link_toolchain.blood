@@ -51,10 +51,15 @@ pub fn link_wasm_ld_program() -> str needs { std.os.Libc } {
 
 /// Supported fallback versioned `ld.lld-<ver>` suffixes probed after LLVM 23 in descending order.
 priv const LLD_FALLBACK_VERSIONS: [u64; 7] = [22, 21, 20, 19, 18, 17, 16]
-priv const PATH_TOOLS_CACHE: str = "path-tools.v1.cache"
+priv const PATH_TOOLS_CACHE: str = "path-tools.v2.cache"
 priv const PATH_PAR_MIN_DIRS: u64 = 8u64
+priv const PATH_TOOLS_CACHE_MAX_BYTES: u64 = 1u64 << 20
+priv const PATH_TOOLS_MAX_SKIPPED: u64 = 1024u64
+priv const PATH_TOOLS_GROUP_OTHER_WRITE: u16 = 0o022u16
+priv const PATH_TOOLS_DIR_MODE: u32 = 0o700u32
+priv const PATH_TOOLS_FILE_MODE: u32 = 0o600u32
 
-@derive(Eq, bind.Pack)
+@derive(Eq, Copy, bind.Pack)
 priv enum PathStatKind { Absent, Present { stat: ProbeStat }, Unreadable }
 
 @derive(Eq, bind.Pack)
@@ -71,9 +76,7 @@ priv struct PathToolsCache {
     priv skipped: Vec<PathEntryStamp>
     priv clang_newest: Option<str>
     priv clang_exec: str
-    priv lld_tag: u8
-    priv lld_ver: u64
-    priv lld_at: str
+    priv lld: LinkLld
     priv lld_exec: str
 }
 
@@ -87,6 +90,9 @@ priv struct PathDirScan {
     priv plain_lld_path: str = ""
     priv skipped_lld: Vec<(u64, str)> = []
 }
+
+@derive(Copy)
+priv enum CacheDirMode { ReadOnly, Create }
 
 priv fn path_tools_std_dirs() -> Vec<str> { ["/usr/bin", "/bin"] }
 priv fn path_tools_keg23_dirs() -> Vec<str> { ["/usr/lib/llvm-23/bin", "/opt/homebrew/opt/lld@23/bin"] }
@@ -102,11 +108,11 @@ priv fn path_tools_keg_dirs() -> Vec<str> {
 
 /// Follow-symlink stat observation for a `PATH` directory or candidate tool file.
 priv fn path_stat_follow(path: str) -> PathStatKind needs { std.os.Libc } {
-    if path == "" { return PathStatKind.Absent }
+    if path == "" { return .Absent }
     let raw = std.bytes.of_str(path)
-    match (try { Result<std.sys.CStat, i32>.Ok { value: std.os.stat_bytes(raw.view_of())? } } catch { std.os.Errno { code } => Result<std.sys.CStat, i32>.Err { error: code } }) {
-        Result.Ok { value: cs } => if std.sys.stat_size(cs) < 0 { PathStatKind.Unreadable } else { PathStatKind.Present { stat: probe_stat_from_cstat(cs) } }
-        Result.Err { error: code } => if code == std.os.ENOENT || code == std.os.ENOTDIR { PathStatKind.Absent } else { PathStatKind.Unreadable }
+    match (try std.os.stat_bytes(raw.view_of())) {
+        .Ok(cs) => if std.sys.stat_size(cs) < 0 { .Unreadable } else { .Present { stat: probe_stat_from_cstat(cs) } }
+        .Err(std.os.Errno { code }) => if code == std.os.ENOENT || code == std.os.ENOTDIR { .Absent } else { .Unreadable }
     }
 }
 
@@ -120,11 +126,11 @@ priv fn path_unique_dirs(path_env: str, style: PathStyle) -> Vec<str> {
 }
 
 priv fn path_stat_many(paths: Vec<str>) -> Vec<PathStatKind> needs { std.os.Libc } {
-    if paths.len() >= PATH_PAR_MIN_DIRS && std.os.target() != std.os.Os.Wasm {
-        let w: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    if paths.len() >= PATH_PAR_MIN_DIRS && !(std.os.target() is .Wasm) {
+        let w = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
         if w >= 2u64 {
             return provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                std.tasks.par_map(paths.view_of(), |p: str| -> PathStatKind { path_stat_follow(p) })
+                std.tasks.par_map(paths.view_of()) { p => path_stat_follow(p) }
             }
         }
     }
@@ -137,56 +143,42 @@ priv fn path_stat_many(paths: Vec<str>) -> Vec<PathStatKind> needs { std.os.Libc
 priv fn path_exists_lstat(path: str) -> bool needs { std.os.Libc } {
     if path == "" { return false }
     let raw = std.bytes.of_str(path)
-    try {
-        let _ = std.os.lstat_bytes(raw.view_of())?
-        true
-    } catch {
-        std.os.Errno { code } => code != std.os.ENOENT && code != std.os.ENOTDIR
+    match (try std.os.lstat_bytes(raw.view_of())) {
+        .Ok(_) => true
+        .Err(std.os.Errno { code }) => code != std.os.ENOENT && code != std.os.ENOTDIR
     }
 }
 
-/// `0` for unversioned `ld.lld`, `16..=23` for `ld.lld-<ver>`, else `None`.
+/// `0` for unversioned `ld.lld`, `16..=23` for `ld.lld-<ver>`, else `.None`.
+/// Matches case-insensitively on `strip_exe_suffix` (Windows) or case-insensitive ASCII (including
+/// case-insensitive POSIX volumes such as macOS APFS) by normalizing through `ascii_lower`.
 priv fn lld_entry_version(name: str, style: PathStyle) -> Option<u64> {
-    if style is PathStyle.Windows {
-        let base = if ascii_ends_with_ignore_case(name, ".exe") { name[0u64..name.len() - 4u64] } else { name[0u64..name.len()] }
-        return lld_entry_version(ascii_lower(base), PathStyle.Posix)
-    }
-    if name == "ld.lld" { return Option.Some(0u64) }
-    if !name.starts_with("ld.lld-") || name.len() != 9u64 { return Option.None }
-    let v = (try std.num.parse_u64(name[7u64..9u64])).ok() ?? return Option.None
-    if v >= 16u64 && v <= 23u64 { Option.Some(v) } else { Option.None }
+    let raw = if style is .Windows { strip_exe_suffix(name) } else { name }
+    let stem = ascii_lower(raw)
+    if stem == "ld.lld" { return .Some(0u64) }
+    if !stem.starts_with("ld.lld-") || stem.len() != 9u64 { return .None }
+    let v = (try std.num.parse_u64(stem[7u64..9u64])).ok() ?? return .None
+    if v >= 16u64 && v <= 23u64 { .Some(v) } else { .None }
 }
 
 /// Direct `ld.lld` probe fallback for a `PATH` directory whose `list_dir` failed (for example a
-/// search-only `0111` directory or a transient error), matching `resolve_elf_lld_for` probes.
+/// search-only `0111` directory or a transient error), matching [[resolve_elf_lld_for]] probes.
 priv fn path_probe_dir_lld(dir: str, style: PathStyle, mut res: PathDirScan) needs { std.os.Libc } {
-    for cn in exe_name_candidates("ld.lld-23", style) {
-        let cand = path_join_sep(dir, cn)
-        if host_tool_is_executable(cand, style) {
-            res.best_lld_ver = 23u64
-            res.best_lld_path = cand
-            break
-        }
-    }
-    if res.best_lld_ver == 0u64 {
+    let one: Vec<str> = [dir.clone()]
+    if link_first_in_dirs_style(one, "ld.lld-23", style) is .Some(cand) {
+        res.best_lld_ver = 23u64
+        res.best_lld_path = cand
+    } else {
         for ver in LLD_FALLBACK_VERSIONS {
-            for cn in exe_name_candidates("ld.lld-$ver", style) {
-                let cand = path_join_sep(dir, cn)
-                if host_tool_is_executable(cand, style) {
-                    res.best_lld_ver = ver
-                    res.best_lld_path = cand
-                    break
-                }
+            if link_first_in_dirs_style(one, "ld.lld-$ver", style) is .Some(cand) {
+                res.best_lld_ver = ver
+                res.best_lld_path = cand
+                break
             }
-            if res.best_lld_ver != 0u64 { break }
         }
     }
-    for cn in exe_name_candidates("ld.lld", style) {
-        let cand = path_join_sep(dir, cn)
-        if host_tool_is_executable(cand, style) {
-            res.plain_lld_path = cand
-            break
-        }
+    if link_first_in_dirs_style(one, "ld.lld", style) is .Some(cand) {
+        res.plain_lld_path = cand
     }
 }
 
@@ -196,8 +188,9 @@ priv fn path_probe_dir_lld(dir: str, style: PathStyle, mut res: PathDirScan) nee
 priv fn path_scan_dir(dir: str, style: PathStyle, track_skipped: bool) -> PathDirScan needs { std.os.Libc } {
     let res = PathDirScan {}
     if dir == "" { return res }
-    let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir)? } catch {
-        std.os.Errno { code } => {
+    let entries = match (try std.os.list_dir(dir)) {
+        .Ok(es) => move es
+        .Err(std.os.Errno { code }) => {
             if code != std.os.ENOENT && code != std.os.ENOTDIR {
                 res.list_failed = true
                 path_probe_dir_lld(dir, style, mut res)
@@ -205,10 +198,11 @@ priv fn path_scan_dir(dir: str, style: PathStyle, track_skipped: bool) -> PathDi
             return res
         }
     }
-    let suffix = if style is PathStyle.Windows { ".exe" } else { "" }
+    let suffix = if style is .Windows { ".exe" } else { "" }
+    let one: Vec<str> = [dir.clone()]
     for e in entries {
         let ename = e.name
-        if clang_major(ename) is Option.Some(major) {
+        if clang_major(ename) is .Some(major) {
             if major > res.best_clang_ver {
                 let cand = path_join_sep(dir, "clang-$major$suffix")
                 if host_tool_is_executable(cand, style) {
@@ -218,19 +212,25 @@ priv fn path_scan_dir(dir: str, style: PathStyle, track_skipped: bool) -> PathDi
                     res.skipped_clang.push((major, cand))
                 }
             }
-        } else if lld_entry_version(ename, style) is Option.Some(ver) {
-            let cand = path_join_sep(dir, ename)
+        } else if lld_entry_version(ename, style) is .Some(ver) {
+            // Probe via the canonical lowercase spelling so case-sensitive POSIX volumes never
+            // pick an uppercase `LD.LLD-23` that `clang -fuse-ld=lld-23` cannot exec, while
+            // case-insensitive POSIX volumes (APFS) and Windows still resolve `LD.LLD-23`.
+            let canon = if ver == 0u64 { "ld.lld" } else { "ld.lld-$ver" }
+            let resolved = link_first_in_dirs_style(one, canon, style)
             if ver == 0u64 {
                 if res.plain_lld_path == "" {
-                    if host_tool_is_executable(cand, style) { res.plain_lld_path = cand }
-                    else if track_skipped { res.skipped_lld.push((0u64, cand)) }
+                    if resolved is .Some(cand) { res.plain_lld_path = cand }
+                    else if track_skipped && path_eq_style(ename, canon, style) {
+                        res.skipped_lld.push((0u64, path_join_sep(dir, ename)))
+                    }
                 }
             } else if ver > res.best_lld_ver {
-                if host_tool_is_executable(cand, style) {
+                if resolved is .Some(cand) {
                     res.best_lld_ver = ver
                     res.best_lld_path = cand
-                } else if track_skipped {
-                    res.skipped_lld.push((ver, cand))
+                } else if track_skipped && (path_eq_style(ename, canon, style) || (style is .Windows && ascii_eq_ignore_case(strip_exe_suffix(ename), canon))) {
+                    res.skipped_lld.push((ver, path_join_sep(dir, ename)))
                 }
             }
         }
@@ -239,11 +239,11 @@ priv fn path_scan_dir(dir: str, style: PathStyle, track_skipped: bool) -> PathDi
 }
 
 priv fn path_scan_dirs(dirs: Vec<str>, style: PathStyle, track_skipped: bool) -> Vec<PathDirScan> needs { std.os.Libc } {
-    if dirs.len() >= PATH_PAR_MIN_DIRS && std.os.target() != std.os.Os.Wasm {
-        let w: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    if dirs.len() >= PATH_PAR_MIN_DIRS && !(std.os.target() is .Wasm) {
+        let w = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
         if w >= 2u64 {
             return provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                std.tasks.par_map(dirs.view_of(), |d: str| -> PathDirScan { path_scan_dir(d, style, track_skipped) })
+                std.tasks.par_map(dirs.view_of()) { d => path_scan_dir(d, style, track_skipped) }
             }
         }
     }
@@ -253,113 +253,246 @@ priv fn path_scan_dirs(dirs: Vec<str>, style: PathStyle, track_skipped: bool) ->
 }
 
 priv fn path_first_in_dirs_exec(dirs: Vec<str>, name: str, style: PathStyle, track_skipped: bool, mut skipped: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    if !track_skipped { return link_first_in_dirs_style(dirs, name, style) }
     let cands = exe_name_candidates(name, style)
     for dir in dirs {
         if dir == "" { continue }
         for cn in cands {
             let cand = path_join_sep(dir, cn)
-            if host_tool_is_executable(cand, style) { return Option.Some(cand) }
+            if host_tool_is_executable(cand, style) { return .Some(cand) }
             // Also record dangling symlinks (`stat` returns ENOENT while `lstat` succeeds) so
             // `skips_safe` suppresses caching and creating the symlink target later cannot stale-hit.
-            if track_skipped && (!(path_stat_follow(cand) is PathStatKind.Absent) || path_exists_lstat(cand)) { skipped.push(cand) }
+            if !(path_stat_follow(cand) is .Absent) || path_exists_lstat(cand) { skipped.push(cand) }
         }
     }
-    Option.None
+    .None
 }
 
-priv fn path_pick_elf_lld(std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>, scans: Vec<PathDirScan>, style: PathStyle, track_skipped: bool, mut skipped_out: Vec<str>) -> (LinkLld, str) needs { std.os.Libc } {
+/// Shared `ld.lld` precedence ladder used by both [[resolve_elf_lld_for]] (when `scans` is empty,
+/// probing `uniq_path` directly) and [[path_tools_resolve_at]] (using pre-scanned `scans`).
+priv fn path_pick_elf_lld_core(
+    std_dirs: Vec<str>,
+    uniq_path: Vec<str>,
+    keg23_dirs: Vec<str>,
+    keg_dirs: Vec<str>,
+    scans: [PathDirScan],
+    use_scans: bool,
+    style: PathStyle,
+    track_skipped: bool,
+    mut skipped_out: Vec<str>,
+) -> (LinkLld, str) needs { std.os.Libc } {
     if path_first_in_dirs_exec(std_dirs, "ld.lld-23", style, track_skipped, mut skipped_out) is .Some(p) {
-        return (LinkLld.Versioned { ver: 23u64 }, p)
+        return (.Versioned { ver: 23u64 }, p)
     }
-    let path_best_ver: u64 = 0u64
+    let path_best_ver = 0u64
     let path_best_exec = ""
     let path_plain_exec = ""
-    for sc in scans {
-        if sc.best_lld_ver > path_best_ver {
-            path_best_ver = sc.best_lld_ver
-            path_best_exec = sc.best_lld_path.clone()
+    if use_scans {
+        for sc in scans {
+            if sc.best_lld_ver > path_best_ver {
+                path_best_ver = sc.best_lld_ver
+                path_best_exec = sc.best_lld_path.clone()
+            }
+            if path_plain_exec == "" && sc.plain_lld_path != "" { path_plain_exec = sc.plain_lld_path.clone() }
         }
-        if path_plain_exec == "" && sc.plain_lld_path != "" { path_plain_exec = sc.plain_lld_path.clone() }
-    }
-    if path_best_ver == 23u64 {
-        return (LinkLld.Versioned { ver: 23u64 }, path_best_exec)
+        if path_best_ver == 23u64 { return (.Versioned { ver: 23u64 }, path_best_exec) }
+    } else if link_first_in_dirs_style(uniq_path, "ld.lld-23", style) is .Some(p) {
+        return (.Versioned { ver: 23u64 }, p)
     }
     if path_first_in_dirs_exec(keg23_dirs, "ld.lld-23", style, track_skipped, mut skipped_out) is .Some(p) {
-        return (LinkLld.At { path: p.clone() }, p)
+        return (.At { path: p.clone() }, p)
     }
     if path_first_in_dirs_exec(keg23_dirs, "ld.lld", style, track_skipped, mut skipped_out) is .Some(p) {
-        return (LinkLld.At { path: p.clone() }, p)
+        return (.At { path: p.clone() }, p)
     }
     for ver in LLD_FALLBACK_VERSIONS {
         let name = "ld.lld-$ver"
         if path_first_in_dirs_exec(std_dirs, name, style, track_skipped, mut skipped_out) is .Some(p) {
-            return (LinkLld.Versioned { ver }, p)
+            return (.Versioned { ver }, p)
         }
-        if path_best_ver == ver {
-            return (LinkLld.Versioned { ver }, path_best_exec)
+        if use_scans {
+            if path_best_ver == ver { return (.Versioned { ver }, path_best_exec) }
+        } else if link_first_in_dirs_style(uniq_path, name, style) is .Some(p) {
+            return (.Versioned { ver }, p)
         }
     }
     if path_first_in_dirs_exec(std_dirs, "ld.lld", style, track_skipped, mut skipped_out) is .Some(p) {
-        return (LinkLld.Lld, p)
+        return (.Lld, p)
     }
-    if path_plain_exec != "" {
-        return (LinkLld.Lld, path_plain_exec)
+    if use_scans {
+        if path_plain_exec != "" { return (.Lld, path_plain_exec) }
+    } else if link_first_in_dirs_style(uniq_path, "ld.lld", style) is .Some(p) {
+        return (.Lld, p)
     }
     if path_first_in_dirs_exec(keg_dirs, "ld.lld", style, track_skipped, mut skipped_out) is .Some(p) {
-        return (LinkLld.At { path: p.clone() }, p)
+        return (.At { path: p.clone() }, p)
     }
-    (LinkLld.Absent, "")
+    (.Absent, "")
 }
 
-priv fn path_tools_decode_lld(entry: PathToolsCache) -> LinkLld {
-    if entry.lld_tag == 1u8 { LinkLld.Lld }
-    else if entry.lld_tag == 2u8 { LinkLld.Versioned { ver: entry.lld_ver } }
-    else if entry.lld_tag == 3u8 { LinkLld.At { path: entry.lld_at.clone() } }
-    else { LinkLld.Absent }
+priv fn path_tools_posix_cache_host() -> bool {
+    !(std.os.target() is .Windows | .Wasm)
 }
 
-priv fn path_tools_cache_dir_trusted(cache_dir: str, style: PathStyle) -> bool needs { std.os.Libc } {
-    if cache_dir == "" { return false }
-    // Reject relative cache roots (such as `toolchain_cache_path`'s `./.cache/blood/toolchain`
-    // fallback when `HOME` / `LOCALAPPDATA` / `USERPROFILE` are unset) so a repo-controlled
-    // working directory can never supply forged tool selections.
-    let is_abs = if style is PathStyle.Windows { path_is_drive_abs(cache_dir) } else { cache_dir.starts_with("/") }
-    if !is_abs { return false }
-    if std.os.target() is .Windows | .Wasm { return true }
-    // On POSIX, require the cache file (when present) and every existing ancestor directory down
-    // from `cache_dir` (`cache_dir`, `derived`) to be non-symlink, owned by `euid`, and not
-    // group/world-writable.
-    let derived = path_join_sep(cache_dir, "derived")
-    let cache_path = path_join_sep(derived, PATH_TOOLS_CACHE)
-    for d in [cache_dir.clone(), derived] {
-        let opened = (try std.os.DirFd.open_dir_nofollow(d)).ok()
-        let Option.Some { value: fd } = opened else { return false }
-        defer std.os.DirFd.close_quiet(move fd)
-        let st_opt = (try fd.borrow().fstat()).ok()
-        let Option.Some { value: st } = st_opt else { return false }
+priv fn path_tools_dir_stat_trusted(st: std.sys.CStat, euid: u32) -> bool {
+    let meta = std.sys.stat_meta(st)
+    (meta.kind is .Dir) && std.sys.stat_uid(st) == euid && (meta.mode & PATH_TOOLS_GROUP_OTHER_WRITE) == 0u16
+}
+
+priv fn path_tools_ancestor_trusted(st: std.sys.CStat, euid: u32) -> bool {
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is .Dir) { return false }
+    let uid = std.sys.stat_uid(st)
+    if uid == euid || uid == 0u32 {
+        // Accept sticky root-owned shared dirs (e.g. `/tmp`, `0o1777`) or non-group/world-writable dirs.
+        let sticky = (meta.mode & 0o1000u16) != 0u16
+        return (uid == 0u32 && sticky) || (meta.mode & PATH_TOOLS_GROUP_OTHER_WRITE) == 0u16
+    }
+    false
+}
+
+/// Normalize `cache_dir` (stripping trailing `/` via [[std.path.trim_dir_in]]), verify its
+/// ancestors above `cache_dir` are non-foreign / non-writable (allowing sticky root-owned `/tmp`
+/// and ignoring OS-level symlinks via `tc_open_existing_real_dir_fd` / `tc_ensure_real_dir_fd`),
+/// and return a pinned, `euid`-owned, non-group/world-writable `DirFd` for `<cache_dir>/derived`.
+/// On `CacheDirMode.Create`, newly created `cache_dir` / `derived` directories are tightened to
+/// `0o700` (so a default `umask 0002` creating `0o775` never self-disables the cache).
+priv fn path_tools_open_derived_dir(cache_dir: str, style: PathStyle, mode: CacheDirMode) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if !path_tools_posix_cache_host() || !link_path_is_abs_for(cache_dir, style) { return .None }
+    let clean = std.path.trim_dir_in(.Posix, cache_dir)
+    if clean == "" || clean == "/" { return .None }
+    let parts = (tc_parse_host_path_for(.Posix, clean, "path-tools cache")).ok() ?? return .None
+    if parts.segments.len() == 0u64 { return .None }
+    let euid = dir_cache_euid()
+    // Verify existing ancestors above the cache root itself are owned by euid or root and not
+    // group/world-writable (except sticky root-owned dirs like `/tmp`).
+    for k in 1u64..parts.segments.len() {
+        let anc = tc_join_prefix_for(.Posix, parts.root_prefix, parts.is_drive_rel, parts.is_verbatim, parts.segments.view_of(), k)
+        if (try std.os.stat_bytes(std.bytes.of_str(anc).view_of())).ok() is .Some(st) {
+            if !path_tools_ancestor_trusted(st, euid) { return .None }
+        }
+    }
+    let root_fd: std.os.DirFd = match mode {
+        .ReadOnly => {
+            let .Some(fd) = (tc_open_existing_real_dir_fd(clean, "path-tools cache")).ok() ?? return .None else { return .None }
+            move fd
+        }
+        .Create => {
+            let existed = path_exists_lstat(clean)
+            let fd = (tc_ensure_real_dir_fd(clean, "path-tools cache")).ok() ?? return .None
+            if !existed {
+                if (try fd.borrow().fstat()).ok() is .Some(st) && std.sys.stat_uid(st) == euid {
+                    let _ = try { std.os.fchmod(fd.raw_fd(), PATH_TOOLS_DIR_MODE)?; true } catch { std.os.Errno { .. } => false }
+                }
+            }
+            move fd
+        }
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let rst = (try root_fd.borrow().fstat()).ok() ?? return .None
+    if !path_tools_dir_stat_trusted(rst, euid) { return .None }
+    let derived_fd: std.os.DirFd = match (try root_fd.open_dir_at_nofollow("derived")) {
+        .Ok(d) => move d
+        .Err(std.os.Errno { code }) => {
+            if !(mode is .Create) || code != std.os.ENOENT { return .None }
+            let mk_ok = match (try root_fd.mkdir_at_bytes("derived", PATH_TOOLS_DIR_MODE)) {
+                .Ok(_) => true
+                .Err(std.os.Errno { code: mc }) => mc == std.os.EEXIST
+            }
+            if !mk_ok { return .None }
+            let d = (try root_fd.open_dir_at_nofollow("derived")).ok() ?? return .None
+            let _ = try { std.os.fchmod(d.raw_fd(), PATH_TOOLS_DIR_MODE)?; true } catch { std.os.Errno { .. } => false }
+            move d
+        }
+    }
+    let dst = (try derived_fd.borrow().fstat()).ok() ?? {
+        std.os.DirFd.close_quiet(move derived_fd)
+        return .None
+    }
+    if !path_tools_dir_stat_trusted(dst, euid) {
+        std.os.DirFd.close_quiet(move derived_fd)
+        return .None
+    }
+    .Some(move derived_fd)
+}
+
+/// TOCTOU-free, non-blocking, size-capped read of `<cache_dir>/derived/<PATH_TOOLS_CACHE>` anchored
+/// to a pinned trusted `DirFd`. Never follows symlinks, never blocks on a FIFO, verifies regular
+/// file ownership and mode (`euid`, no `0o022`) via `fstat`, and caps reads at
+/// `PATH_TOOLS_CACHE_MAX_BYTES`.
+priv fn path_tools_cache_read_at(cache_dir: str, style: PathStyle) -> Option<PathToolsCache> needs { std.os.Libc } {
+    let .Some(dir) = path_tools_open_derived_dir(cache_dir, style, .ReadOnly) else { return .None }
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = (try dir.open_at_bytes(std.bytes.of_str(PATH_TOOLS_CACHE).view_of(), flags, 0u32)).ok() ?? return .None
+    defer std.os.close_quiet(move fd)
+    let st = (try fd.fstat()).ok() ?? return .None
+    let meta = std.sys.stat_meta(st)
+    let sz = std.sys.stat_size(st)
+    if !(meta.kind is .File) || std.sys.stat_uid(st) != dir_cache_euid() || (meta.mode & PATH_TOOLS_GROUP_OTHER_WRITE) != 0u16 || sz <= 0 || sz.to_u64() > PATH_TOOLS_CACHE_MAX_BYTES {
+        return .None
+    }
+    let want = sz.to_u64()
+    let buf = Vec.filled(want, 0u8)
+    let got = 0u64
+    while got < want {
+        let n = (try fd.read(mut buf[got..want])).ok() ?? return .None
+        if n == 0u64 { break }
+        got += n
+    }
+    if got != want { return .None }
+    let extra = [0u8; 1]
+    let more = (try fd.read(mut extra)).ok() ?? return .None
+    if more != 0u64 { return .None }
+    (try blood.codec.unpack<PathToolsCache>(buf)).ok()
+}
+
+/// TOCTOU-free atomic write of `entry` inside a pinned trusted `<cache_dir>/derived` `DirFd`
+/// using `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`) + `rename_at_bytes`.
+priv fn path_tools_cache_write_at(cache_dir: str, style: PathStyle, entry: PathToolsCache) -> bool needs { std.os.Libc } {
+    let bytes = blood.codec.pack(entry)
+    if bytes.len() == 0u64 || bytes.len() > PATH_TOOLS_CACHE_MAX_BYTES { return false }
+    let .Some(dir) = path_tools_open_derived_dir(cache_dir, style, .Create) else { return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    if (try dir.fstatat(PATH_TOOLS_CACHE, std.os.AT_SYMLINK_NOFOLLOW)).ok() is .Some(st) {
         let meta = std.sys.stat_meta(st)
-        if !(meta.kind is std.sys.FileKind.Dir) || std.sys.stat_uid(st) != dir_cache_euid() || (meta.mode & 18u16) != 0u16 {
+        if !(meta.kind is .File) || std.sys.stat_uid(st) != dir_cache_euid() || (meta.mode & PATH_TOOLS_GROUP_OTHER_WRITE) != 0u16 {
             return false
         }
     }
-    let raw = std.bytes.of_str(cache_path)
-    let lst = (try std.os.lstat_bytes(raw.view_of())).ok()
-    let Option.Some { value: fst } = lst else { return false }
-    let fmeta = std.sys.stat_meta(fst)
-    (fmeta.kind is std.sys.FileKind.File) && std.sys.stat_uid(fst) == dir_cache_euid() && (fmeta.mode & 18u16) == 0u16
+    let pid = std.os.current_pid().to_u64()
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    for attempt in 0u64..16u64 {
+        let tmp = ".${PATH_TOOLS_CACHE}.tmp.${pid}.${attempt}"
+        let fd = match (try dir.open_at_bytes(std.bytes.of_str(tmp).view_of(), flags, PATH_TOOLS_FILE_MODE)) {
+            .Ok(f) => move f
+            .Err(std.os.Errno { code }) => if code == std.os.EEXIST { continue } else { return false }
+        }
+        let wrote = (try std.os.write_all(fd, bytes.view_of())).is_ok()
+        let chmod_ok = (try std.os.fchmod(fd.raw, PATH_TOOLS_FILE_MODE)).is_ok()
+        let closed = (try std.os.close(move fd)).is_ok()
+        if !wrote || !chmod_ok || !closed {
+            update_unlink_at_quiet(dir.borrow_dir(), tmp)
+            return false
+        }
+        if (try dir.borrow_dir().rename_at_bytes(std.bytes.of_str(tmp).view_of(), dir.borrow_dir(), std.bytes.of_str(PATH_TOOLS_CACHE).view_of())).is_ok() {
+            return true
+        }
+        update_unlink_at_quiet(dir.borrow_dir(), tmp)
+        return false
+    }
+    false
 }
 
 priv fn path_tools_cache_enabled(path_env: str) -> bool needs { std.os.Libc } {
-    if std.os.target() == std.os.Os.Wasm || VerifyMode.from_env() is VerifyMode.Verify || path_env != env_text("PATH") {
+    if !path_tools_posix_cache_host() || VerifyMode.from_env() is .Verify || path_env != env_text("PATH") {
         return false
     }
-    let style = host_path_style()
-    let dir = toolchain_cache_dir()
-    if style is PathStyle.Windows { path_is_drive_abs(dir) } else { dir.starts_with("/") }
+    link_path_is_abs_for(toolchain_cache_dir(), host_path_style())
 }
 
 priv fn path_eq_style(a: str, b: str, style: PathStyle) -> bool {
-    if style is PathStyle.Windows { ascii_eq_ignore_case(a, b) } else { a == b }
+    if style is .Windows { ascii_eq_ignore_case(a, b) } else { a == b }
 }
 
 priv fn path_in_dirs_named(exec_path: str, dirs: [str], names: [str], style: PathStyle) -> bool {
@@ -367,8 +500,7 @@ priv fn path_in_dirs_named(exec_path: str, dirs: [str], names: [str], style: Pat
     for d in dirs {
         if d == "" { continue }
         for nm in names {
-            let cand = path_join_sep(d, nm)
-            if path_eq_style(exec_path, cand, style) { return true }
+            if path_eq_style(exec_path, path_join_sep(d, nm), style) { return true }
         }
     }
     false
@@ -378,6 +510,14 @@ priv fn path_tools_lld_ver_supported(ver: u64) -> bool {
     if ver == 23u64 { return true }
     for v in LLD_FALLBACK_VERSIONS { if v == ver { return true } }
     false
+}
+
+priv fn path_tools_skipped_allowed(p: str, all_dirs: [str], style: PathStyle) -> bool {
+    if p == "" { return false }
+    let base = path_basename(p)
+    let is_cand = clang_major(base) is .Some(_) || lld_entry_version(base, style) is .Some(_)
+    if !is_cand { return false }
+    path_in_dirs_named(p, all_dirs, [base.clone()], style)
 }
 
 priv fn path_tools_cache_valid(
@@ -390,54 +530,55 @@ priv fn path_tools_cache_valid(
     keg23_dirs: [str],
     keg_dirs: [str],
 ) -> bool needs { std.os.Libc } {
-    if entry.path_env != path_env || entry.style_win != (style is PathStyle.Windows) { return false }
-    // Every directory in the expected search set must appear in the exact order with a live stamp.
-    if entry.stamps.len() != all_dirs.len() { return false }
+    if entry.path_env != path_env || entry.style_win != (style is .Windows) { return false }
+    if entry.stamps.len() != all_dirs.len() || entry.skipped.len() > PATH_TOOLS_MAX_SKIPPED { return false }
     for idx in 0u64..all_dirs.len() {
         if entry.stamps[idx].path != all_dirs[idx] { return false }
     }
-    // Validate `clang_newest` <-> `clang_exec` consistency and location inside `uniq_path`.
-    let suffix = if style is PathStyle.Windows { ".exe" } else { "" }
+    for s in entry.skipped {
+        if !path_tools_skipped_allowed(s.path, all_dirs, style) { return false }
+    }
+    let suffix = if style is .Windows { ".exe" } else { "" }
     match entry.clang_newest {
-        Option.None => if entry.clang_exec != "" { return false }
-        Option.Some(name) => {
+        .None => if entry.clang_exec != "" { return false }
+        .Some(name) => {
             if entry.clang_exec == "" { return false }
-            let Option.Some(ver) = clang_major(name) else { return false }
+            let .Some(ver) = clang_major(name) else { return false }
             if ver == 0u64 || name != "clang-$ver$suffix" { return false }
             if !path_in_dirs_named(entry.clang_exec, uniq_path, [name.clone()], style) { return false }
             if !host_tool_is_executable(entry.clang_exec, style) { return false }
         }
     }
-    // Validate `(lld_tag, lld_ver, lld_at)` <-> `lld_exec` consistency and allowed directories.
-    if entry.lld_tag == 0u8 {
-        if entry.lld_ver != 0u64 || entry.lld_at != "" || entry.lld_exec != "" { return false }
-    } else if entry.lld_tag == 1u8 {
-        if entry.lld_ver != 0u64 || entry.lld_at != "" || entry.lld_exec == "" { return false }
-        let cands = exe_name_candidates("ld.lld", style)
-        if !path_in_dirs_named(entry.lld_exec, std_dirs, cands.view_of(), style) && !path_in_dirs_named(entry.lld_exec, uniq_path, cands.view_of(), style) { return false }
-        if !host_tool_is_executable(entry.lld_exec, style) { return false }
-    } else if entry.lld_tag == 2u8 {
-        if entry.lld_at != "" || entry.lld_exec == "" || !path_tools_lld_ver_supported(entry.lld_ver) { return false }
-        let cands = exe_name_candidates("ld.lld-${entry.lld_ver}", style)
-        if !path_in_dirs_named(entry.lld_exec, std_dirs, cands.view_of(), style) && !path_in_dirs_named(entry.lld_exec, uniq_path, cands.view_of(), style) { return false }
-        if !host_tool_is_executable(entry.lld_exec, style) { return false }
-    } else if entry.lld_tag == 3u8 {
-        if entry.lld_ver != 0u64 || entry.lld_at == "" || entry.lld_exec == "" || !path_eq_style(entry.lld_at, entry.lld_exec, style) { return false }
-        let c23 = exe_name_candidates("ld.lld-23", style)
-        let cplain = exe_name_candidates("ld.lld", style)
-        let in_keg23 = path_in_dirs_named(entry.lld_at, keg23_dirs, c23.view_of(), style) || path_in_dirs_named(entry.lld_at, keg23_dirs, cplain.view_of(), style)
-        let in_keg = path_in_dirs_named(entry.lld_at, keg_dirs, cplain.view_of(), style)
-        if !in_keg23 && !in_keg { return false }
-        if !host_tool_is_executable(entry.lld_exec, style) { return false }
-    } else {
-        return false
+    match entry.lld {
+        .Absent => if entry.lld_exec != "" { return false }
+        .Lld => {
+            if entry.lld_exec == "" { return false }
+            let cands = exe_name_candidates("ld.lld", style)
+            if !path_in_dirs_named(entry.lld_exec, std_dirs, cands.view_of(), style) && !path_in_dirs_named(entry.lld_exec, uniq_path, cands.view_of(), style) { return false }
+            if !host_tool_is_executable(entry.lld_exec, style) { return false }
+        }
+        .Versioned { ver } => {
+            if entry.lld_exec == "" || !path_tools_lld_ver_supported(ver) { return false }
+            let cands = exe_name_candidates("ld.lld-$ver", style)
+            if !path_in_dirs_named(entry.lld_exec, std_dirs, cands.view_of(), style) && !path_in_dirs_named(entry.lld_exec, uniq_path, cands.view_of(), style) { return false }
+            if !host_tool_is_executable(entry.lld_exec, style) { return false }
+        }
+        .At { path } => {
+            if path == "" || entry.lld_exec == "" || !path_eq_style(path, entry.lld_exec, style) { return false }
+            let c23 = exe_name_candidates("ld.lld-23", style)
+            let cplain = exe_name_candidates("ld.lld", style)
+            let in_keg23 = path_in_dirs_named(path, keg23_dirs, c23.view_of(), style) || path_in_dirs_named(path, keg23_dirs, cplain.view_of(), style)
+            let in_keg = path_in_dirs_named(path, keg_dirs, cplain.view_of(), style)
+            if !in_keg23 && !in_keg { return false }
+            if !host_tool_is_executable(entry.lld_exec, style) { return false }
+        }
     }
     let paths: Vec<str> = Vec.with_capacity(entry.stamps.len() + entry.skipped.len())
     for s in entry.stamps { paths.push(s.path.clone()) }
     for s in entry.skipped { paths.push(s.path.clone()) }
     let live = path_stat_many(paths)
     if live.len() != entry.stamps.len() + entry.skipped.len() { return false }
-    let i: u64 = 0u64
+    let i = 0u64
     for s in entry.stamps {
         if live[i] != s.kind { return false }
         i += 1u64
@@ -450,26 +591,16 @@ priv fn path_tools_cache_valid(
 }
 
 /// Resolve both `newest_versioned_clang` and `link_elf_lld` in one pass, reusing
-/// `<toolchain_cache>/derived/path-tools.v1.cache` across processes when every `PATH` and
-/// standard/keg directory stamp and the winning executables still hold. Bypasses the disk cache
-/// under `BLOOD_VERIFY=1|full`, on Wasm, when a caller supplies a custom `PATH`, or whenever any
-/// directory stamp is within `probe_cutoff()`.
+/// `<toolchain_cache>/derived/path-tools.v2.cache` on POSIX via a pinned trusted `DirFd` when
+/// every `PATH` and standard/keg directory stamp and the winning executables still hold.
 priv fn path_tools_resolve_with_cache(cache_dir: str, path_env: str, style: PathStyle, std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>) -> (Option<str>, LinkLld) needs { std.os.Libc } {
     path_tools_resolve_at(cache_dir, path_env, style, std_dirs, keg23_dirs, keg_dirs, probe_cutoff())
 }
 
 priv fn path_is_keg23_lld(path: str, keg23_dirs: Vec<str>, style: PathStyle) -> bool {
-    for d in keg23_dirs {
-        if d == "" { continue }
-        for base in ["ld.lld-23", "ld.lld"] {
-            for cn in exe_name_candidates(base, style) {
-                let cand = path_join_sep(d, cn)
-                let eq = if style is PathStyle.Windows { ascii_eq_ignore_case(path, cand) } else { path == cand }
-                if eq { return true }
-            }
-        }
-    }
-    false
+    let c23 = exe_name_candidates("ld.lld-23", style)
+    let cplain = exe_name_candidates("ld.lld", style)
+    path_in_dirs_named(path, keg23_dirs.view_of(), c23.view_of(), style) || path_in_dirs_named(path, keg23_dirs.view_of(), cplain.view_of(), style)
 }
 
 priv fn path_tools_resolve_at(cache_dir: str, path_env: str, style: PathStyle, std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>, cutoff: (i64, i64)) -> (Option<str>, LinkLld) needs { std.os.Libc } {
@@ -480,20 +611,18 @@ priv fn path_tools_resolve_at(cache_dir: str, path_env: str, style: PathStyle, s
     for d in std_dirs { if d != "" && seen.insert(d.clone()) { all_dirs.push(d.clone()) } }
     for d in keg23_dirs { if d != "" && seen.insert(d.clone()) { all_dirs.push(d.clone()) } }
     for d in keg_dirs { if d != "" && seen.insert(d.clone()) { all_dirs.push(d.clone()) } }
-    let cache_abs = cache_dir != "" && (if style is PathStyle.Windows { path_is_drive_abs(cache_dir) } else { cache_dir.starts_with("/") })
-    let cache_path = if cache_abs { path_join_sep(path_join_sep(cache_dir, "derived"), PATH_TOOLS_CACHE) } else { "" }
-    if cache_abs && path_tools_cache_dir_trusted(cache_dir, style) {
-        if toolchain_cache_read<PathToolsCache>(cache_path) is Option.Some(hit)
+    let use_cache = path_tools_posix_cache_host() && link_path_is_abs_for(cache_dir, style)
+    if use_cache {
+        if path_tools_cache_read_at(cache_dir, style) is .Some(hit)
             && path_tools_cache_valid(hit, path_env, style, all_dirs.view_of(), uniq_path.view_of(), std_dirs.view_of(), keg23_dirs.view_of(), keg_dirs.view_of())
         {
-            return (hit.clang_newest, path_tools_decode_lld(hit))
+            return (hit.clang_newest, hit.lld)
         }
     }
-    let track = cache_abs && !std.os.windows()
-    let raw_stamps = if track { path_stat_many(all_dirs) } else { [] }
-    let scans = path_scan_dirs(uniq_path, style, track)
-    let suffix = if style is PathStyle.Windows { ".exe" } else { "" }
-    let best_clang: u64 = 0u64
+    let raw_stamps = if use_cache { path_stat_many(all_dirs) } else { [] }
+    let scans = path_scan_dirs(uniq_path, style, use_cache)
+    let suffix = if style is .Windows { ".exe" } else { "" }
+    let best_clang = 0u64
     let best_clang_exec = ""
     for sc in scans {
         if sc.best_clang_ver > best_clang {
@@ -501,33 +630,31 @@ priv fn path_tools_resolve_at(cache_dir: str, path_env: str, style: PathStyle, s
             best_clang_exec = sc.best_clang_path.clone()
         }
     }
-    let clang_newest = if best_clang == 0u64 { Option<str>.None } else { Option.Some("clang-$best_clang$suffix") }
+    let clang_newest: Option<str> = if best_clang == 0u64 { .None } else { .Some("clang-$best_clang$suffix") }
     let skipped_paths: Vec<str> = []
-    let (lld, lld_exec) = path_pick_elf_lld(std_dirs, keg23_dirs, keg_dirs, scans, style, track, mut skipped_paths)
+    let (lld, lld_exec) = path_pick_elf_lld_core(std_dirs, uniq_path, keg23_dirs, keg_dirs, scans.view_of(), true, style, use_cache, mut skipped_paths)
     let any_list_failed = false
-    for sc in scans {
-        if sc.list_failed { any_list_failed = true }
-    }
-    if track && !any_list_failed && raw_stamps.len() == all_dirs.len() {
+    for sc in scans { if sc.list_failed { any_list_failed = true } }
+    if use_cache && !any_list_failed && raw_stamps.len() == all_dirs.len() {
         let stamps: Vec<PathEntryStamp> = Vec.with_capacity(all_dirs.len())
         let dirs_safe = for i in 0u64..all_dirs.len() {
             let k = raw_stamps[i]
             match k {
-                PathStatKind.Present { stat } => if !probe_stat_safe(stat, cutoff) { break false }
-                PathStatKind.Absent => ()
-                PathStatKind.Unreadable => break false
+                .Present { stat } => if !probe_stat_safe(stat, cutoff) { break false }
+                .Absent => ()
+                .Unreadable => break false
             }
             stamps.push(PathEntryStamp { path: all_dirs[i].clone(), kind: k })
         } else { true }
         if dirs_safe {
             // `PATH/ld.lld-23` outranks `keg23_dirs`, while `keg23_dirs` outranks `PATH/ld.lld-22`,
             // so give a `keg23` winner effective version `22` when filtering higher `skipped_lld`.
-            let lld_win_ver: u64 = match lld {
-                LinkLld.Versioned { ver } => ver
-                LinkLld.At { path } => if path_is_keg23_lld(path, keg23_dirs, style) { 22u64 } else { 0u64 }
+            let lld_win_ver = match lld {
+                .Versioned { ver } => ver
+                .At { path } => if path_is_keg23_lld(path, keg23_dirs, style) { 22u64 } else { 0u64 }
                 _ => 0u64
             }
-            let lld_has_plain = lld is LinkLld.Lld
+            let lld_has_plain = lld is .Lld
             let skip_seen = Set.new<str>()
             let uniq_skip: Vec<str> = []
             for p in skipped_paths { if skip_seen.insert(p.clone()) { uniq_skip.push(p.clone()) } }
@@ -540,29 +667,25 @@ priv fn path_tools_resolve_at(cache_dir: str, path_env: str, style: PathStyle, s
                     if higher && skip_seen.insert(lp.clone()) { uniq_skip.push(lp.clone()) }
                 }
             }
-            let skip_kinds = path_stat_many(uniq_skip)
-            let skipped: Vec<PathEntryStamp> = Vec.with_capacity(uniq_skip.len())
-            let skips_safe = for i in 0u64..uniq_skip.len() {
-                let k = skip_kinds[i]
-                match k {
-                    PathStatKind.Present { stat } => if !probe_stat_safe(stat, cutoff) || host_tool_is_executable(uniq_skip[i], style) { break false }
-                    PathStatKind.Absent | PathStatKind.Unreadable => break false
+            if uniq_skip.len() <= PATH_TOOLS_MAX_SKIPPED {
+                let skip_kinds = path_stat_many(uniq_skip)
+                let skipped: Vec<PathEntryStamp> = Vec.with_capacity(uniq_skip.len())
+                let skips_safe = for i in 0u64..uniq_skip.len() {
+                    let k = skip_kinds[i]
+                    match k {
+                        .Present { stat } => if !probe_stat_safe(stat, cutoff) || host_tool_is_executable(uniq_skip[i], style) { break false }
+                        .Absent | .Unreadable => break false
+                    }
+                    skipped.push(PathEntryStamp { path: uniq_skip[i].clone(), kind: k })
+                } else { true }
+                if skips_safe && (best_clang_exec == "" || host_tool_is_executable(best_clang_exec, style)) && (lld_exec == "" || host_tool_is_executable(lld_exec, style)) {
+                    let _ = path_tools_cache_write_at(cache_dir, style, PathToolsCache {
+                        path_env: path_env.clone(), style_win: style is .Windows,
+                        stamps: move stamps, skipped: move skipped,
+                        clang_newest: clang_newest.clone(), clang_exec: best_clang_exec,
+                        lld: lld.clone(), lld_exec,
+                    })
                 }
-                skipped.push(PathEntryStamp { path: uniq_skip[i].clone(), kind: k })
-            } else { true }
-            if skips_safe && (best_clang_exec == "" || host_tool_is_executable(best_clang_exec, style)) && (lld_exec == "" || host_tool_is_executable(lld_exec, style)) {
-                let (lld_tag, lld_ver, lld_at) = match lld {
-                    LinkLld.Absent => (0u8, 0u64, "")
-                    LinkLld.Lld => (1u8, 0u64, "")
-                    LinkLld.Versioned { ver } => (2u8, ver, "")
-                    LinkLld.At { path } => (3u8, 0u64, path.clone())
-                }
-                let _ = toolchain_cache_write<PathToolsCache>(cache_path, PathToolsCache {
-                    path_env: path_env.clone(), style_win: style is PathStyle.Windows,
-                    stamps: move stamps, skipped: move skipped,
-                    clang_newest: clang_newest.clone(), clang_exec: best_clang_exec,
-                    lld_tag, lld_ver, lld_at, lld_exec,
-                })
             }
         }
     }
@@ -573,31 +696,11 @@ priv fn path_tools_resolve_at(cache_dir: str, path_env: str, style: PathStyle, s
 /// Homebrew dirs, preferring `ld.lld-23` and LLVM 23 kegs, then versioned `ld.lld-22`..`ld.lld-16`,
 /// then unversioned `ld.lld` and generic keg dirs.
 priv fn resolve_elf_lld_for(path_env: str, std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>, style: PathStyle) -> LinkLld needs { std.os.Libc } {
-    if link_first_in_dirs_style(std_dirs, "ld.lld-23", style) is Option.Some {
-        return LinkLld.Versioned { ver: 23 }
-    }
     let uniq_path = path_unique_dirs(path_env, style)
-    if uniq_path.len() >= PATH_PAR_MIN_DIRS {
-        let scans = path_scan_dirs(uniq_path, style, false)
-        let skipped: Vec<str> = []
-        return path_pick_elf_lld(std_dirs, keg23_dirs, keg_dirs, scans, style, false, mut skipped).0
-    }
-    if link_first_in_dirs_style(uniq_path, "ld.lld-23", style) is Option.Some {
-        return LinkLld.Versioned { ver: 23 }
-    }
-    if link_first_in_dirs_style(keg23_dirs, "ld.lld-23", style) is .Some(value) { return LinkLld.At { path: value } }
-    if link_first_in_dirs_style(keg23_dirs, "ld.lld", style) is .Some(value) { return LinkLld.At { path: value } }
-    for ver in LLD_FALLBACK_VERSIONS {
-        let name = "ld.lld-$ver"
-        if link_first_in_dirs_style(std_dirs, name, style) is Option.Some || link_first_in_dirs_style(uniq_path, name, style) is Option.Some {
-            return LinkLld.Versioned { ver }
-        }
-    }
-    if link_first_in_dirs_style(std_dirs, "ld.lld", style) is Option.Some || link_first_in_dirs_style(uniq_path, "ld.lld", style) is Option.Some {
-        return LinkLld.Lld
-    }
-    if link_first_in_dirs_style(keg_dirs, "ld.lld", style) is .Some(value) { return LinkLld.At { path: value } }
-    LinkLld.Absent
+    let use_scans = uniq_path.len() >= PATH_PAR_MIN_DIRS && link_first_in_dirs_style(std_dirs, "ld.lld-23", style) is .None
+    let scans: Vec<PathDirScan> = if use_scans { path_scan_dirs(uniq_path, style, false) } else { [] }
+    let skipped: Vec<str> = []
+    path_pick_elf_lld_core(std_dirs, uniq_path, keg23_dirs, keg_dirs, scans.view_of(), use_scans, style, false, mut skipped).0
 }
 
 priv fn resolve_elf_lld(path_env: str, std_dirs: Vec<str>, keg23_dirs: Vec<str>, keg_dirs: Vec<str>) -> LinkLld needs { std.os.Libc } {
