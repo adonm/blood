@@ -24,24 +24,57 @@ priv fn open_distinct_sidecar(p: Pager, name: str, st: std.sys.Stat) -> FileRef 
     guard_open_existing(name, sidecar_open_how(p), st)?
 }
 
+/// Mark a WAL base `.Inherited` / `.Unknown` whenever a previously missing `-wal`
+/// is adopted or `begin_generation_until` fails after attaching one, so the next
+/// write or checkpoint drains both the inode and parent directory.
+priv fn mark_wal_inherited(mut p: Pager, log: WalState) {
+    let back = log
+    back.handoff = .Inherited
+    back.stable = .Unknown
+    p.snap.base = .Wal(back)
+}
+
+/// Install a newly adopted `-wal` descriptor and invalidate any prior `.Adopted`
+/// / `.Empty` evidence recorded while `p.files.wal` was `.None`.
+priv fn attach_wal(mut p: Pager, wal: FileRef) {
+    p.files.wal = .Some(wal)
+    if p.snap.base is .Wal(log) { mark_wal_inherited(mut p, log) }
+}
+
 /// Open newly created sidecars a peer added after this lease was pinned. The
 /// first WAL created by another WAL-mode connection appears while an already
 /// open peer still has no -wal descriptor; refresh adopts it under the index
-/// locks already held for the snapshot. Callers invoke `check_adoption_names`
-/// first so a renamed database returns `Busy` without poisoning.
+/// locks already held for the snapshot. Re-checks `check_adoption_names` after
+/// sampling candidate stats so a cross-database rename/swap fails `Busy`
+/// without binding a replacement database's sidecar (a swap after the second
+/// check fails `Busy` in `guard_open_existing` against the sampled stat).
 priv fn adopt_new_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    if p.files.wal is .None {
-        if regular_stat(p.files.wal_name)? is .Some(w) {
-            p.files.wal = .Some(open_distinct_sidecar(p, p.files.wal_name, w)?)
-        }
-    }
+    check_adoption_names(p)?
+    let wal_st: Option<std.sys.Stat> = if p.files.wal is .None { regular_stat(p.files.wal_name)? } else { .None }
     // A live pin is WAL presence: a journal named beside it belongs to another owner.
-    if p.lease.guard is .Live { return }
-    if p.files.journal is .None {
-        if regular_stat(p.files.journal_name)? is .Some(j) {
-            p.files.journal = .Some(open_distinct_sidecar(p, p.files.journal_name, j)?)
-        }
+    let journal_st: Option<std.sys.Stat> = if !(p.lease.guard is .Live) && p.files.journal is .None {
+        regular_stat(p.files.journal_name)?
+    } else {
+        .None
     }
+    if wal_st is .None && journal_st is .None { return }
+    check_adoption_names(p)?
+    let new_wal: Option<FileRef> = if wal_st is .Some(w) {
+        .Some(open_distinct_sidecar(p, p.files.wal_name, w)?)
+    } else {
+        .None
+    }
+    errdefer close_slot(mut new_wal)
+    let new_journal: Option<FileRef> = if journal_st is .Some(j) {
+        if new_wal is .Some(wref) && has_file_identity(j) && j.file_id() == .Some(wref.id) {
+            fail Error.Io
+        }
+        .Some(open_distinct_sidecar(p, p.files.journal_name, j)?)
+    } else {
+        .None
+    }
+    if new_wal is .Some(wref) { attach_wal(mut p, wref) }
+    if new_journal is .Some(jref) { p.files.journal = .Some(jref) }
 }
 
 /// A log adopted by name must sit beside the very main and index this pin
@@ -56,13 +89,13 @@ priv fn check_adoption_names(p: Pager) needs { std.sys.Fs } fails { Error } {
 /// Adopt a `-wal` file created by a peer after this shared WAL lease opened
 /// (such as a read-only `sqlite3` reader opening `-wal` with `O_RDWR | O_CREAT`
 /// without advancing the published `-shm` header). No-op once `p.files.wal` is
-/// attached.
+/// attached; resets `WalState` to `.Inherited` / `.Unknown` via `attach_wal`.
 priv fn adopt_live_wal_sidecar(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if !can_adopt_live_wal(p) { return }
     let .Some(w) = regular_stat(p.files.wal_name)? else { return }
     if !has_file_identity(w) { fail Error.Io }
     check_adoption_names(p)?
-    p.files.wal = .Some(open_distinct_sidecar(p, p.files.wal_name, w)?)
+    attach_wal(mut p, open_distinct_sidecar(p, p.files.wal_name, w)?)
 }
 
 /// Discard the old snapshot, reopen it through open_base under the caller's
@@ -407,6 +440,22 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
     true
 }
 
+priv fn poison_refresh(mut p: Pager) needs { std.sys.Fs } {
+    p.wal_token = .None
+    p.phase = .Poisoned
+    release_tx_locks(mut p)
+}
+
+/// Adopt newly appearing sidecars before `reload_snapshot`. Preserves `Busy`
+/// without poisoning (e.g. a renamed or swapped database, since `p` has not
+/// been mutated), while poisoning on non-`Busy` errors such as `Io`.
+priv fn adopt_new_sidecars_for_refresh(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if (try adopt_new_sidecars(mut p)) is .Err(e) {
+        if !(e is .Busy) { poison_refresh(mut p) }
+        fail e
+    }
+}
+
 /// Reload the committed snapshot from the shared WAL index after another
 /// connection publishes, sampling the index through `maps` when it is a live
 /// view of it. Always acquires a transaction/statement read-mark slot first;
@@ -429,16 +478,13 @@ priv fn refresh_pager_in(mut p: Pager, maps: [ShmMap]) -> bool needs { std.sys.F
         .Some(tok) => if tok == new_token { return false },
         .None => ()
     }
-    check_adoption_names(p)?
+    adopt_new_sidecars_for_refresh(mut p)?
     let loaded = try {
-        adopt_new_sidecars(mut p)?
         reload_snapshot(mut p, access)?
         true
     }
     if loaded is .Err(e) {
-        p.wal_token = .None
-        p.phase = .Poisoned
-        release_tx_locks(mut p)
+        poison_refresh(mut p)
         fail e
     }
     p.wal_token = .Some(new_token)
@@ -469,9 +515,8 @@ priv fn refresh_writer_locked_in(mut p: Pager, maps: [ShmMap]) -> bool needs { s
         return false
     }
     if !(p.lease.guard is .Live) { fail Error.Busy }
-    check_adoption_names(p)?
+    adopt_new_sidecars_for_refresh(mut p)?
     let loaded = try {
-        adopt_new_sidecars(mut p)?
         let backfill = read_shm_u32_in(mut p, GUARD_SHM_BACKFILL, maps)?
         let attempted = read_shm_u32_in(mut p, GUARD_SHM_ATTEMPTED, maps)?
         let slot: ReadSlot = if cur.end == 0 { .Zero } else { .Positive(1, cur.end) }
@@ -481,9 +526,7 @@ priv fn refresh_writer_locked_in(mut p: Pager, maps: [ShmMap]) -> bool needs { s
         true
     }
     if loaded is .Err(e) {
-        p.wal_token = .None
-        p.phase = .Poisoned
-        release_tx_locks(mut p)
+        poison_refresh(mut p)
         fail e
     }
     p.wal_token = .Some(cur)

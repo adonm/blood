@@ -195,15 +195,6 @@ priv fn passive_index_current(mut p: Pager, gen: Generation, frames: u32) -> boo
     pub.salt1 == gen.header.salt1 && pub.salt2 == gen.header.salt2 && pub.end == frames
 }
 
-/// Revert `log` back to `.Inherited` / `.Unknown` when `begin_generation_until`
-/// fails after attaching a newly created or peer-adopted `-wal`, so a retry on
-/// the same handle still drains the inode and parent directory.
-priv fn ww_revert_attached_wal(mut p: Pager, log: WalState) {
-    let back = log
-    back.handoff = .Inherited
-    back.stable = .Unknown
-    p.snap.base = .Wal(back)
-}
 
 priv fn ww_acquire_reader_locks(mut p: Pager, mut lock0_held: bool, mut span_held: bool, deadline: u64) needs { std.sys.Fs } fails { Error } {
     if !lock0_held { acquire_shm_lock_until(mut p, GUARD_WAL_READ_LOCK, 1, deadline)?; lock0_held = true }
