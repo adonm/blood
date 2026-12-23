@@ -662,6 +662,9 @@ fn build_product_second_chance(mut product: BuildProduct, mut cs: blood.query.Qu
     if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("artifact hit=1 via=second-chance-${verified.how} native_probes=${verified.probes}") }
     }
+    if disk.is_system() {
+        blood.drive_core.link_sweep_stale_stage_dirs(blood.drive_core.path_parent_dir(out))
+    }
     build_product_replay_pgo(saved.pgo_report)
     if inv.format is .Json {
         let .Some(prev) = held.evidence else { return .HitNeedJson }

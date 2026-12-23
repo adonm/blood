@@ -614,3 +614,218 @@ pub fn link_unlink_publish_lock(out_path: str) needs { std.os.Libc } {
     defer { std.os.DirFd.close_quiet(move dir) }
     let _ = try dir.unlink_at(leaf, 0)
 }
+
+priv fn link_parse_decimal_u64_span(s: str, start: u64, end: u64, allow_zero: bool) -> Option<u64> {
+    if end <= start { return .None }
+    let n = end - start
+    if n > 20u64 { return .None }
+    if s.byte(start) == '0' {
+        if allow_zero && n == 1u64 { return .Some(0u64) }
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10u64 { return .None }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn link_parse_pid_span(s: str, start: u64, end: u64) -> Option<u32> {
+    let .Some(v) = link_parse_decimal_u64_span(s, start, end, false) else { return .None }
+    if v > std.sys.PID_MAX { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn link_is_lower_hex16_span(s: str, start: u64) -> bool {
+    if s.len() < start + 16u64 { return false }
+    for i in start..(start + 16u64) {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn link_parse_pid_nonce_from(leaf: str, start: u64) -> Option<u32> {
+    let dash: Option<u64> = .None
+    for i in start..leaf.len() {
+        if leaf.byte(i) == '-' {
+            dash = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = dash else { return .None }
+    let .Some(pid) = link_parse_pid_span(leaf, start, pos) else { return .None }
+    let .Some(_) = link_parse_decimal_u64_span(leaf, pos + 1u64, leaf.len(), true) else { return .None }
+    .Some(pid)
+}
+
+/// Parse the owning PID from a Blood link staging directory leaf name, or `None` for any
+/// unrelated entry. Matches only exact Blood staging directory shapes:
+/// - `.b2-link-<pid>-<nonce>` (`link_proof` output stage)
+/// - `.blood-dsym-<pid>-<nonce>` (`build_product_link_apple_dsym` stage)
+/// - `.blood-stage-<pid>-<nonce>` (`windows_pe_stage` stage)
+/// - `.blood-link-<16hex>-<pid>-<16hex>` (`link_open_scratch` stage)
+priv fn link_stale_stage_dir_pid(leaf: str) -> Option<u32> {
+    if leaf.starts_with(".b2-link-") {
+        return link_parse_pid_nonce_from(leaf, 9u64)
+    }
+    if leaf.starts_with(".blood-dsym-") {
+        return link_parse_pid_nonce_from(leaf, 12u64)
+    }
+    if leaf.starts_with(".blood-stage-") {
+        return link_parse_pid_nonce_from(leaf, 13u64)
+    }
+    if leaf.starts_with(".blood-link-") {
+        // `.blood-link-` (12) + 16hex + `-` (1) + <pid> + `-` (1) + 16hex.
+        let n = leaf.len()
+        if n < 47u64 { return .None }
+        if !link_is_lower_hex16_span(leaf, 12u64) { return .None }
+        if leaf.byte(28u64) != '-' { return .None }
+        let tail_dash = n - 17u64
+        if tail_dash <= 29u64 || leaf.byte(tail_dash) != '-' { return .None }
+        if !link_is_lower_hex16_span(leaf, tail_dash + 1u64) { return .None }
+        return link_parse_pid_span(leaf, 29u64, tail_dash)
+    }
+    .None
+}
+
+/// Fail-closed PID liveness check: returns `true` only when `Process.kill(pid, 0)` reports
+/// `ESRCH` (no such process). Live processes (`Ok`), other users' processes (`EPERM`), and
+/// unsupported/invalid probes (`ENOSYS`/`EINVAL`) all return `false`.
+priv fn link_pid_is_dead(pid: u32) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH
+    }
+}
+
+priv fn link_dir_stat_ok(st: std.sys.CStat, is_posix: bool, my_uid: u32, want_id: Option<std.sys.FileId>) -> bool {
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.Dir) { return false }
+    if is_posix && std.sys.stat_uid(st) != my_uid { return false }
+    if want_id is .Some(wid) {
+        if meta.file_id() != .Some(wid) { return false }
+    }
+    true
+}
+
+/// Descriptor-relative, symlink-refusing, identity-verified removal of one stale staging
+/// directory under `parent_fd`: opens `leaf` with `O_DIRECTORY | O_NOFOLLOW`, checks `fstat`
+/// kind/uid/`FileId`, clears children through the open descriptor (`DirFd.clear_tree`), closes
+/// it, re-checks `fstatat(..., AT_SYMLINK_NOFOLLOW)`, and unlinks the empty directory with
+/// `AT_REMOVEDIR`.
+priv fn link_remove_verified_stage_dir(
+    parent_fd: std.os.DirFd,
+    leaf: str,
+    is_posix: bool,
+    my_uid: u32,
+    want_id: Option<std.sys.FileId>,
+) needs { std.os.Libc } {
+    let opened = try parent_fd.open_dir_at_nofollow(leaf)
+    let child: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    let cleared: bool = {
+        defer std.os.DirFd.close_quiet(move child)
+        match (try child.borrow_dir().as_fd().fstat()) {
+            .Ok(st_fd) if link_dir_stat_ok(st_fd, is_posix, my_uid, want_id) => {
+                try {
+                    std.os.DirFd.clear_tree(child)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false
+                }
+            }
+            .Ok(_) | .Err(_) => false
+        }
+    }
+    if !cleared { return }
+    let st_after = match (try parent_fd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(st) => st
+        .Err(_) => return
+    }
+    if !link_dir_stat_ok(st_after, is_posix, my_uid, want_id) { return }
+    parent_fd.unlink_at(leaf, std.os.AT_REMOVEDIR) ?? ()
+}
+
+priv fn link_sweep_stale_stage_dirs_with(parent: str) needs { std.os.Libc, std.sys.Process } {
+    let dir_path = if parent == "" { "." } else { parent }
+    let opened = try std.os.DirFd.open_dir(dir_path)
+    let parent_fd: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    defer { std.os.DirFd.close_quiet(move parent_fd) }
+    let entries = match (try parent_fd.list_dir()) {
+        .Ok(xs) => xs
+        .Err(_) => return
+    }
+    let self_pid = std.sys.Process.pid()
+    let is_posix = !(std.os.target() is .Windows | .Wasm)
+    let my_uid: u32 = if is_posix { host_geteuid() } else { 0u32 }
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.Dir) { continue }
+        let .Some(pid) = link_stale_stage_dir_pid(entry.name) else { continue }
+        if pid == self_pid { continue }
+        let st_at = match (try parent_fd.fstatat_bytes(entry.name, std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(st) => st
+            .Err(_) => continue
+        }
+        if !link_dir_stat_ok(st_at, is_posix, my_uid, .None) { continue }
+        if !link_pid_is_dead(pid) { continue }
+        let want_id = std.sys.stat_meta(st_at).file_id()
+        link_remove_verified_stage_dir(parent_fd, entry.name, is_posix, my_uid, want_id)
+    }
+}
+
+/// Best-effort sweep of stale Blood link staging directories in `parent` (or `.` when empty)
+/// left behind by dead processes after an interrupted or killed build. Never removes entries
+/// owned by the current process or any live process, never follows symlinks, never touches
+/// non-directories or unrelated names, and never fails the caller.
+pub fn link_sweep_stale_stage_dirs(parent: str) needs { std.os.Libc } {
+    provide { std.sys.SystemProcess } { link_sweep_stale_stage_dirs_with(parent) }
+}
+
+/// Create a private `0700` sibling staging directory `<parent>/<prefix><pid>-<nonce>` using
+/// exclusive `mkdir`, first best-effort sweeping stale staging directories in `parent` left by
+/// dead processes (skipped when `parent` is already an inner private staging directory).
+pub fn link_make_private_stage_dir_in(
+    flavor: std.path.PathFlavor,
+    parent: str,
+    prefix: str,
+    tag: str,
+) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    if parent != "" {
+        std.os.mkdir_all(parent)?
+    }
+    if link_stale_stage_dir_pid(path_basename(parent)) is .None {
+        link_sweep_stale_stage_dirs(parent)
+    }
+    let pid = std.os.current_pid().to_i32()
+    let seed = std.rt.temp_nonce(pid, tag)
+    for attempt in 0..64u64 {
+        let leaf = "${prefix}${pid.to_i64()}-${std.u64.wrapping_add(seed, attempt)}"
+        let cand = std.path.join_in(flavor, parent, leaf)
+        let created = try {
+            std.os.mkdir(cand, 448u32)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
+        }
+        if created { return cand }
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+/// Host-flavor wrapper for [[link_make_private_stage_dir_in]].
+pub fn link_make_private_stage_dir(parent: str, prefix: str, tag: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    link_make_private_stage_dir_in(std.path.host_flavor(), parent, prefix, tag)?
+}

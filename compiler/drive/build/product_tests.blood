@@ -3898,3 +3898,46 @@ fn main() -> u8 {
         assert rel_db1_app == rel_db2_cold
     }
 }
+
+test "blood build warm cache hit sweeps dead .b2-link dirs beside output while preserving own and custom dirs (#1850)" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-bp-1850")?
+        defer { std.os.remove_all(dir) ?? () }
+        let db = "$dir/db"
+        let pkg = "$dir/pkg"
+        let out = "$pkg/out"
+        std.os.mkdir_all(pkg)?
+        bp_write("$pkg/package.blood", "Package { name: \"app\" }\n")?
+        bp_write("$pkg/main.blood", "namespace app;\npub fn main() -> u8 { 7u8 }\n")?
+
+        let cmd = Command.Build { entry: "app.main", out: out.clone(), dev: true }
+        assert bp_build(db, pkg, cmd)? == 0
+        assert bp_exit(out)? == 7
+
+        // Obtain a guaranteed dead PID via real SIGKILL + reap.
+        let sleep_cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut sleep_cmd, "30")
+        let child = std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions.piped())?
+        let dead_pid = child.pid()
+        std.sys.IoChild.abort(move child)
+
+        let own_pid = std.os.current_pid()
+        let dead_stage = "$pkg/.b2-link-${dead_pid.to_u64()}-12345"
+        let own_stage = "$pkg/.b2-link-${own_pid.to_u64()}-12345"
+        let custom_dir = "$pkg/.b2-link-custom"
+        std.os.mkdir_all("$dead_stage/nested")?
+        bp_write("$dead_stage/nested/out", "stale")?
+        std.os.mkdir_all(own_stage)?
+        bp_write("$own_stage/keep", "own")?
+        std.os.mkdir_all(custom_dir)?
+        bp_write("$custom_dir/keep", "custom")?
+
+        // Warm cache-hit rebuild must still sweep the dead staging dir without touching live/custom dirs.
+        assert bp_build(db, pkg, cmd)? == 0
+        assert bp_exit(out)? == 7
+        assert !std.os.exists(dead_stage)?
+        assert std.os.exists("$own_stage/keep")?
+        assert std.os.exists("$custom_dir/keep")?
+    }
+}

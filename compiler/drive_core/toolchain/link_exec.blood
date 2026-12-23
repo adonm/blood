@@ -28,6 +28,10 @@ pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> Li
         knobs: link_knobs_for_driver(plan.knobs, link_driver_is_clang(target, plan.kind, resolved_cc, plan.knobs.lto)),
         ..plan.clone()
     }
+    let sweep_parent = path_parent_dir(effective.out_path)
+    if link_stale_stage_dir_pid(path_basename(sweep_parent)) is .None {
+        link_sweep_stale_stage_dirs(sweep_parent)
+    }
     let pid: i32 = std.os.current_pid().to_i32()
     let nonce: u64 = link_scratch_nonce(pid, effective.out_path)
     link_objects_with_raw_nonce(effective, inputs, raw_cc, resolved_cc, pid, nonce, started_ns)?
