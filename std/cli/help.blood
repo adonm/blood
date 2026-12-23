@@ -359,8 +359,8 @@ priv fn declared_above(s: cli.Spec, base: u64, name: str, kind: OptKind) -> bool
 /// ancestor already spells it) and, on a versioned root, `-V, --version`.
 priv fn builtin_rows(s: cli.Spec, base: u64, entered: u64) -> Vec<Row> {
     let rows: Vec<Row> = []
-    let has_h_short: bool = declared_above(s, entered, "h", OptKind.Short)
-    let has_h_long: bool = declared_above(s, entered, "help", OptKind.Long)
+    let has_h_short: bool = declared_above(s, entered, "h", .Short)
+    let has_h_long: bool = declared_above(s, entered, "help", .Long)
     if !has_h_short && !has_h_long {
         rows.push(Row { left: "-h, --help", text: "Print help" })
     } else if !has_h_long {
@@ -369,8 +369,8 @@ priv fn builtin_rows(s: cli.Spec, base: u64, entered: u64) -> Vec<Row> {
         rows.push(Row { left: "-h", text: "Print help" })
     }
     if s.version.len > 0 && base == 0 {
-        let has_v_short: bool = declared_above(s, entered, "V", OptKind.Short)
-        let has_v_long: bool = declared_above(s, entered, "version", OptKind.Long)
+        let has_v_short: bool = declared_above(s, entered, "V", .Short)
+        let has_v_long: bool = declared_above(s, entered, "version", .Long)
         if !has_v_short && !has_v_long {
             rows.push(Row { left: "-V, --version", text: "Print version" })
         } else if !has_v_long {
@@ -403,7 +403,7 @@ priv fn arg_sections(
     for ai in 0..s.args.len() {
         let a = s.args[ai]
         if !own_chain.contains(a.cmd) { continue }
-        let Some(left) = effective_row_left(s, path, ai) else { continue }
+        let .Some(left) = effective_row_left(s, path, ai) else { continue }
         // Register named sections before visibility filtering so section ordering stays identical
         // across HelpLevel::Short/Long/All.
         if a.section.len > 0 {
@@ -524,7 +524,7 @@ pub fn help(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel) -> str {
             out.push("\n")
         }
     }
-    if more_global || more_own || (!(level is cli.HelpLevel.All) && has_hidden_cmd(s, base)) {
+    if more_global || more_own || (!(level is .All) && has_hidden_cmd(s, base)) {
         out.push("\n")
         if level is cli.HelpLevel.Short {
             out.push("Run '${cmd_path(s, base)} --help' for the full reference.\n")
