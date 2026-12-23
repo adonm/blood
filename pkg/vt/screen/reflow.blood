@@ -1655,7 +1655,6 @@ priv fn rf_height_only_resize(
     mut saved_ext: Option<SavedCursor>,
 ) {
     let old_rows: u64 = s.rows
-    let old_total: u64 = s.pages.total_rows
     let old_sb: u64 = s.scrollback_len()
     let old_scroll_offset: u64 = s.scroll_offset
     let old_top_abs: u64 = if old_scroll_offset >= old_sb { 0u64 } else { old_sb - old_scroll_offset }
@@ -1675,15 +1674,7 @@ priv fn rf_height_only_resize(
     } else {
         .None
     }
-    let old_copy_end: u64 = old_total
-    if dst_rows < old_rows {
-        let min_keep_cursor: u64 = old_cur_abs + 1u64
-        let min_keep_rows: u64 = old_sb + dst_rows
-        while old_copy_end > min_keep_rows && old_copy_end > min_keep_cursor {
-            if !page_list_row_has_no_text(s.pages, old_copy_end - 1u64) { break }
-            old_copy_end -= 1u64
-        }
-    }
+    let old_copy_end: u64 = screen_trimmed_copy_end(mut s, dst_rows, old_sb, old_cur_abs + 1u64)
     let rmap: ResizeMap = screen_resize(mut s, dst_rows, dst_cols, modes)
     if old_cur_abs < rmap.src_start || old_cur_abs - rmap.src_start < rmap.new_sb {
         let clamped: RfCursorPos = rf_clamp_top_cursor(old_cur_pw, dst_cols)
@@ -1749,6 +1740,9 @@ priv fn rf_height_only_resize(
                 s.scroll_offset = new_sb - mapped_top
             }
         }
+        if s.pages.cold_count > 0u64 {
+            s.materialize_viewport()
+        }
     }
     let src_count: u64 = if old_copy_end > rmap.src_start { old_copy_end - rmap.src_start } else { 0u64 }
     let dst_count: u64 = if src_count > s.pages.total_rows { s.pages.total_rows } else { src_count }
@@ -1763,7 +1757,13 @@ priv fn rf_height_only_resize(
                 if mk.abs_row >= rmap.src_start && mk.abs_row < src_end {
                     let new_abs: u64 = mk.abs_row - rmap.src_start
                     let new_col: u64 = if mk.col >= dst_cols { dst_cols - 1u64 } else { mk.col }
-                    let rid: RowId = s.row_meta(new_abs).row_id()
+                    // Preserved rows keep their `RowId` across `screen_resize`; reuse `mk.row_id`
+                    // on cold rows so mark remapping does not decode each cold page on height resize.
+                    let rid: RowId = if page_list_is_row_cold(s.pages, new_abs) {
+                        mk.row_id
+                    } else {
+                        s.row_meta(new_abs).row_id()
+                    }
                     targets.push(.Some(MarkTarget { abs_row: new_abs, col: new_col, row_id: rid }))
                 } else {
                     targets.push(.None)
@@ -1847,9 +1847,6 @@ pub fn screen_reflow_resize_with_kitty(
     if dst_rows == old_rows && dst_cols == old_cols {
         return
     }
-    if s.pages.cold_count > 0u64 {
-        s.pages.materialize_all()
-    }
     if dst_cols == old_cols || !modes.autowrap {
         rf_height_only_resize(mut s, dst_rows, dst_cols, modes, mut saved_ext)
         if kitty.placement_count() > 0u64 {
@@ -1857,6 +1854,9 @@ pub fn screen_reflow_resize_with_kitty(
             rf_prune_kitty_after_end(mut kitty, s.evicted_rows, s.pages.total_rows)
         }
         return
+    }
+    if s.pages.cold_count > 0u64 {
+        s.pages.materialize_all()
     }
     let old_evicted: u64 = s.evicted_rows
     let old_total: u64 = s.pages.total_rows

@@ -317,10 +317,12 @@ test "compress round-trip preserves 10k+ rich rows losslessly across all read/sc
     assert t.format_vt(t.scrollback_len()) == ref_t.format_vt(ref_t.scrollback_len())
 
     let _ = t.compress_cold_scrollback(1000u64)
-    assert t.scrollback_stats().cold_pages > 0u64
+    let cold_before_height: u64 = t.scrollback_stats().cold_pages
+    assert cold_before_height > 0u64
     t.resize(40u64, 53u64)
     ref_t.resize(40u64, 53u64)
-    assert t.scrollback_stats().cold_pages == 0u64
+    let cold_after_height: u64 = t.scrollback_stats().cold_pages
+    assert cold_after_height > 0u64 && cold_after_height <= cold_before_height
     assert t.format_plain(t.scrollback_len()) == ref_t.format_plain(ref_t.scrollback_len())
 }
 
@@ -1649,4 +1651,199 @@ test "compress_cold_scrollback keeps zero-budget probe read-only and drops work 
     assert p_done.pages_compressed == 0
     assert !p_done.has_more
     assert t.primary.compress_work is .None
+}
+
+test "same-width resize keeps cold scrollback compressed, protects exposed guard pages, and drops tail pages" {
+    let cfg = Config {
+        size: GridSize.new(24u64, 80u64),
+        scrollback: .Bytes(16u64 * 1024u64 * 1024u64),
+        ..Config {}
+    }
+    let t = Terminal.with_config(cfg)
+    let ref_t = Terminal.with_config(cfg)
+    let rcap = t.primary.pages.rows_cap
+    let i: u64 = 0u64
+    // 6+ pages with plenty of headroom on the tail page so 24 -> 40 stays inside the same live_guard,
+    // plus OSC 133 marks inside cold pages to confirm mark remapping does not decode them.
+    while i < rcap * 5u64 + 80u64 {
+        let chunk = if i % 100u64 == 0u64 {
+            "\x1b]133;A\x07prompt line ${i} abcdefghijklmnopqrstuvwxyz0123456789\r\n"
+        } else {
+            "line ${i} abcdefghijklmnopqrstuvwxyz0123456789\r\n"
+        }
+        t.feed_str(chunk)
+        ref_t.feed_str(chunk)
+        i += 1u64
+    }
+    let _ = t.compress_cold_scrollback(1000u64)
+    let cold0 = t.scrollback_stats().cold_pages
+    assert cold0 >= 4u64
+    let sample_rid0 = t.primary.row_meta(10u64).row_id()
+    let pages_cap0 = t.primary.pages.pages.len()
+
+    // Grow 24 -> 40 with cursor at bottom (pad_bottom == 0): cold pages remain untouched and only
+    // the two `dirty` bitsets plus the mark-remap target vector allocate (3 heap allocs total).
+    let ga0 = std.perf.heap_allocs()
+    t.resize(40u64, 80u64)
+    let ga1 = std.perf.heap_allocs()
+    assert ga1 - ga0 == 3u64
+    ref_t.resize(40u64, 80u64)
+    assert t.scrollback_stats().cold_pages == cold0
+    assert t.primary.pages.pages.len() == pages_cap0
+    assert t.scrollback_len() == ref_t.scrollback_len()
+    assert t.primary.row_meta(10u64).row_id() == sample_rid0
+    assert t.primary.marks.len() == ref_t.primary.marks.len()
+    let mi: u64 = 0u64
+    while mi < t.primary.marks.len() {
+        assert t.primary.marks.get(mi) == ref_t.primary.marks.get(mi)
+        mi += 1u64
+    }
+
+    // Shrink 40 -> 20 with cursor near top so trailing blank rows are trimmed without waking cold pages.
+    t.feed_str("\x1b[2;1H")
+    ref_t.feed_str("\x1b[2;1H")
+    t.resize(20u64, 80u64)
+    ref_t.resize(20u64, 80u64)
+    assert t.scrollback_stats().cold_pages == cold0
+    assert t.scrollback_len() == ref_t.scrollback_len()
+
+    // Grow 20 -> 36 with cursor mid-screen (pad_bottom == 16): cold pages remain untouched.
+    t.resize(36u64, 80u64)
+    ref_t.resize(36u64, 80u64)
+    assert t.scrollback_stats().cold_pages == cold0
+    assert t.scrollback_len() == ref_t.scrollback_len()
+    assert t.format_plain(t.scrollback_len()) == ref_t.format_plain(ref_t.scrollback_len())
+
+    // Scroll to top, re-compress (interior pages 2..3 stay cold), then grow across a page boundary
+    // (36 -> rcap + 100): every page in the new protected band (view_guard..=view_last and
+    // live_guard..ring_count) must be live, even when scrolled back.
+    t.scroll(.Top)
+    let _ = t.compress_cold_scrollback(1000u64)
+    t.resize(rcap + 100u64, 80u64)
+    let (vg, vl, lg) = cm_protected_ranges(t.primary)
+    let rc = t.primary.pages.ring_count
+    let rel: u64 = 0u64
+    while rel < rc {
+        if cm_is_rel_protected(rel, rc, vg, vl, lg) {
+            let pid = t.primary.pages.ring[(t.primary.pages.ring_head + rel) & t.primary.pages.ring_mask].to_u64()
+            assert !t.primary.pages.pages[pid].is_cold()
+        }
+        rel += 1u64
+    }
+
+    // Multi-page drop_newest (rcap + 100 -> 24) retires a full blank tail page into `free`, and
+    // growing back to rcap + 100 reuses it without allocating an extra page slot or leaking text.
+    let tall = Terminal.with_config(cfg)
+    tall.resize(rcap + 100u64, 80u64)
+    tall.feed_str("\x1b[1;1Hkeep-me\x1b[2;1H\x1b[J\x1b[1;1H")
+    let tall_pages = tall.primary.pages.pages.len()
+    assert tall.primary.pages.ring_count == 2u64
+    tall.resize(24u64, 80u64)
+    assert tall.primary.pages.ring_count == 1u64
+    assert tall.primary.pages.free.len() == 1u64
+    tall.resize(rcap + 100u64, 80u64)
+    assert tall.primary.pages.ring_count == 2u64
+    assert tall.primary.pages.pages.len() == tall_pages
+    assert tall.row_text(0u64) == "keep-me"
+    assert tall.row_text(rcap + 10u64) == ""
+
+    // Width-changing resize still materializes all cold pages.
+    t.scroll(.Bottom)
+    t.resize(24u64, 80u64)
+    let _ = t.compress_cold_scrollback(1000u64)
+    assert t.scrollback_stats().cold_pages > 0u64
+    t.resize(24u64, 60u64)
+    assert t.scrollback_stats().cold_pages == 0u64
+}
+
+test "same-width resize unbinds links on permuted tail trim and trims bounded cold scrollback" {
+    // 1. Permuted alt-screen page (scroll region) + hyperlinks on top (dropped via drop_oldest on
+    //    shrink) and row 9 (retained at row 5 because linked rows are not no-text), plus a direct
+    //    `page_list_drop_newest` call unbinding the remaining link on a permuted slot, and a
+    //    permuted BCE-only tail row trimmed and re-grown cleanly.
+    let t = Terminal.with_config(Config {
+        size: GridSize.new(12u64, 40u64),
+        scrollback: .Bytes(1024u64 * 1024u64),
+        ..Config {}
+    })
+    t.feed_str("\x1b[?1049h\x1b[2;10r\x1b[10;1H\r\n\r\n\x1b[r")
+    assert t.alt.pages.has_permuted
+    t.feed_str("\x1b[2;1H\x1b]8;;https://example.com/top\x07top\x1b]8;;\x07")
+    t.feed_str("\x1b[10;1H\x1b]8;;https://example.com/bot\x07bot\x1b]8;;\x07")
+    t.feed_str("\x1b[11;1H\x1b[41m\x1b[K\x1b[m\x1b[1;1H")
+    let alt_pid = t.alt.pages.locate(9u64).page_id.to_u64()
+    assert t.alt.pages.pages[alt_pid].links.live_links == 2u64
+    // Row 10 (BCE-only) trims via drop_newest; rows 0..4 (incl. row 1 top link) drop via drop_oldest;
+    // row 9 (bot link) shifts to row 5.
+    t.resize(6u64, 40u64)
+    assert t.alt.rows == 6u64
+    assert t.alt.pages.pages[alt_pid].links.live_links == 1u64
+    assert t.hyperlink_at(5u64, 0u64) is .Some(_)
+    // Growing back produces clean default-bg blank rows where BCE row 10 and row 11 used to sit.
+    t.resize(12u64, 40u64)
+    assert t.alt.rows == 12u64
+    assert t.row_text(6u64) == ""
+    let bce_loc = t.alt.pages.locate(6u64)
+    assert std.buf.get<u64>(t.alt.pages.pages[bce_loc.page_id.to_u64()].cells, bce_loc.cell_off) == 0u64
+    // Direct page_list_drop_newest unbinds the link sitting in a permuted row_slot.
+    page_list_drop_newest(mut t.alt.pages, 3u64)
+    assert t.alt.pages.total_rows == 3u64
+    assert t.alt.pages.pages[alt_pid].links.live_links == 0u64
+
+    // 2. Bounded scrollback (max_total_rows > 0): shrinking height drops oldest rows from the cold
+    //    head page via drop_oldest without decoding remaining cold content; output matches ref.
+    let bcfg = Config {
+        size: GridSize.new(24u64, 80u64),
+        scrollback: .Bytes(500u64 * 1024u64),
+        ..Config {}
+    }
+    let bt = Terminal.with_config(bcfg)
+    let bref = Terminal.with_config(bcfg)
+    assert bt.primary.pages.max_total_rows > 0u64
+    let k: u64 = 0u64
+    while k < 1800u64 {
+        let s = "bounded-${k}-0123456789abcdef0123456789abcdef\r\n"
+        bt.feed_str(s)
+        bref.feed_str(s)
+        k += 1u64
+    }
+    let _ = bt.compress_cold_scrollback(1000u64)
+    bt.resize(16u64, 80u64)
+    bref.resize(16u64, 80u64)
+    assert bt.scrollback_len() == bref.scrollback_len()
+    assert bt.format_plain(bt.scrollback_len()) == bref.format_plain(bref.scrollback_len())
+
+    // 3. Full-capacity pad_bottom fallback: when scrollback fills `max_pages * rows_cap` and a
+    //    mid-screen vertical grow would exceed it after `drop_oldest`, the fallback rebuilds a fresh
+    //    `PageList` and preserves exact row parity with an uncompressed reference terminal.
+    let fcfg = Config {
+        size: GridSize.new(10u64, 80u64),
+        scrollback: .Bytes(3u64 * PAGE_CELL_BYTES),
+        ..Config {}
+    }
+    let ft = Terminal.with_config(fcfg)
+    let fref = Terminal.with_config(fcfg)
+    assert ft.primary.pages.max_total_rows == 0u64
+    let cap = ft.primary.pages.max_pages * ft.primary.pages.rows_cap
+    let fill = cap - 1u64
+    let fi: u64 = 0u64
+    while fi < fill {
+        let s = "full-${fi}\r\n"
+        ft.feed_str(s)
+        fref.feed_str(s)
+        fi += 1u64
+    }
+    assert ft.primary.pages.total_rows == cap
+    assert ft.primary.pages.head_skip == 0u64
+    ft.feed_str("\x1b[2;1H")
+    fref.feed_str("\x1b[2;1H")
+    let _ = ft.compress_cold_scrollback(1000u64)
+    assert ft.scrollback_stats().cold_pages > 0u64
+    ft.resize(20u64, 80u64)
+    fref.resize(20u64, 80u64)
+    assert ft.scrollback_stats().cold_pages == 0u64
+    assert ft.primary.evicted_rows == 10u64
+    assert ft.scrollback_len() == cap - 20u64
+    assert ft.scrollback_len() == fref.scrollback_len()
+    assert ft.format_plain(ft.scrollback_len()) == fref.format_plain(fref.scrollback_len())
 }
