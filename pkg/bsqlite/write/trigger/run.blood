@@ -137,7 +137,7 @@ priv fn try_direct_trigger_insert(mut p: Pager, cat: Catalog, owner: Table, even
     let headroom = MAX_RETAINED - stack_bytes
     if trigger_spool_cap_upper(step.width, 0) > headroom { return .None }
     let t = cat.schema.tables[ti.raw]
-    if t.generated_order.len() != 0 || cat.tables[ti.raw].defaults.len() != 0 { return .None }
+    if t.generated_order.len() != 0 || table_has_dynamic_default(t, cat.tables[ti.raw]) { return .None }
     let .Some(target) = (try table_object(cat, ti)).ok() else { return .None }
     if trigger_target_has_trigger(cat, target) { return .None }
     let q = step.arena
@@ -358,12 +358,20 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
     TriggerCursor { rows, floor, retained }
 }
 
+priv fn table_has_dynamic_default(t: Table, rules: Rules) -> bool {
+    if rules.defaults.len() != 0 { return true }
+    for c in t.cols {
+        if dflt_short_unsupported(c.dflt) { return true }
+    }
+    false
+}
+
 priv fn trigger_insert(cat: Catalog, dest: ChangeTarget, t: Table, sql: SqlState, step: TriggerStep, bytes: [u8], target: ObjectRef,
                   caller: ObjectRef) -> EventFrame fails { Error } {
-    let defaults = trigger_table_defaults(t, state_now_ns(sql))?
-    let row = WriteRow { id: 0, vals: defaults.clone() }
+    let row = WriteRow { id: 0, vals: trigger_table_defaults(t, state_now_ns(sql))? }
     let automatic = !t.without_rowid
-    let omitted = Vec.filled(t.cols.len(), true)
+    let has_expr_defaults = dest is .Table(ti) && table_has_dynamic_default(t, cat.tables[ti.raw])
+    let omitted: Vec<bool> = if has_expr_defaults { Vec.filled(t.cols.len(), true) } else { [] }
     let vals: Vec<OwnedVal> = Vec.with_capacity(step.width)
     decode_owned(bytes, step.width + 1, mut vals)?
     if vals.len() != step.width { fail Error.Corrupt }
@@ -372,7 +380,7 @@ priv fn trigger_insert(cat: Catalog, dest: ChangeTarget, t: Table, sql: SqlState
     for field in step.targets {
         let .Some(value) = (try vals.pop()).ok() else { fail Error.Corrupt }
         match field {
-            .Column(col) => omitted[col.raw] = false
+            .Column(col) => if has_expr_defaults { omitted[col.raw] = false }
             .Rowid => {
                 if value is .Null { continue }
                 automatic = false
@@ -381,13 +389,13 @@ priv fn trigger_insert(cat: Catalog, dest: ChangeTarget, t: Table, sql: SqlState
         let aff = if step.target is .Some(.View | .Virtual) { Affinity.None } else { assignment_affinity(t, field) }
         mu_assign(mut row, field, move value, aff, t.rowid_alias, true, mut data)?
     }
-    if dest is .Table(ti) && cat.tables[ti.raw].defaults.len() != 0 {
+    if dest is .Table(ti) && has_expr_defaults {
         let rules = cat.tables[ti.raw]
         let dtmp = std.bytes.Bytes.new()
         for i in 0..t.cols.len() {
             if t.rowid_alias == .Some(i.to_u32()) || !omitted[i] { continue }
             if dflt_short_unsupported(t.cols[i].dflt) {
-                row.vals[i] = eval_col_default(t, rules, defaults.view_of(), i, sql, mut dtmp)?
+                row.vals[i] = eval_col_default(t, rules, [], i, sql, mut dtmp, mut data)?
             }
         }
     }

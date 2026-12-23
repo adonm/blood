@@ -1431,7 +1431,7 @@ priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<
             fts.push(move ft)
             continue
         }
-        let def = try { write_table_with_key(sql, hash_key)? } catch { e => fail catalog_error(e) }
+        let def = try { write_table_with_key_mode(sql, hash_key, .DeferUnsupported)? } catch { e => fail catalog_error(e) }
         if !name_eq(name, def.table.name) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
         if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
         def.table.sql = move sql

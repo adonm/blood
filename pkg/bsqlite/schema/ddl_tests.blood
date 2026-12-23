@@ -745,7 +745,7 @@ test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowe
         let d = write_table(good)?
         assert d.table.cols[0].dflt is .Expr(_)
         let retained = 0u64
-        let defs = ss_default_exprs(d.table, true, mut retained)?
+        let defs = ss_default_exprs(d.table, .Strict, mut retained)?
         assert defs.len() == 1 && defs[0].state is .Ready(_)
     }
     // Malformed, non-constant, or disallowed DEFAULT (expr) forms fail with Error.Sql.
@@ -754,6 +754,7 @@ test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowe
         "CREATE TABLE t(a INT DEFAULT (rowid))",
         "CREATE TABLE t(a INT DEFAULT (\"hi\"))",
         "CREATE TABLE t(a INT DEFAULT (word))",
+        "CREATE TABLE t(a INT DEFAULT (foo.bar.baz))",
         "CREATE TABLE t(a INT DEFAULT ((SELECT 1)))",
         "CREATE TABLE t(a INT DEFAULT (EXISTS (SELECT 1)))",
         "CREATE TABLE t(a INT DEFAULT (?))",
@@ -763,21 +764,57 @@ test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowe
         "CREATE TABLE t(a INT DEFAULT ())",
         "CREATE TABLE t(a INT DEFAULT (1 + ))",
         "CREATE TABLE t(a INT DEFAULT (1, 2))",
+        "CREATE TABLE t(a INT DEFAULT (length(1, 2)))",
     ] {
         assert dt_sql(bad)
     }
-    // Unsupported scalar features (custom UDFs / REGEXP / MATCH) are rejected on CREATE TABLE
-    // (strict=true) but deferred per-column when opening an existing DB (strict=false)
-    // so unrelated tables stay writable.
+    // Malformed or illegal DEFAULT (expr) forms — including shadowed earlier
+    // occurrences — are rejected in BOTH .Strict and .DeferUnsupported modes so
+    // corrupt schemas are never silently admitted.
+    for malformed in [
+        "CREATE TABLE t(a INT, b TEXT DEFAULT (uuid() + ) DEFAULT 'ok')",
+        "CREATE TABLE t(a INT, b TEXT DEFAULT (my_udf(a)) DEFAULT 'ok')",
+        "CREATE TABLE t(a INT, b INT DEFAULT (a + 1) DEFAULT 1)",
+        "CREATE TABLE t(a INT, b INT DEFAULT (1 + ))",
+        "CREATE TABLE t(a INT, b INT DEFAULT ((SELECT 1)))",
+        "CREATE TABLE t(a INT, b INT DEFAULT (?))",
+        "CREATE TABLE t(a INT, b INT DEFAULT (row_number() OVER ()))",
+        "CREATE TABLE t(a INT, b INT DEFAULT (count(*) OVER ()))",
+        "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' REGEXP ))",
+        "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' GLOB a))",
+        "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' MATCH a))",
+        "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' REGEXP 'b' ESCAPE a))",
+    ] {
+        assert (try write_table(malformed)) is .Err(_)
+        assert (try write_table_with_key_mode(malformed, default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
+    }
+    // Unevaluable SQLite-accepted defaults (0/1/2-arg unknown UDFs/builtins, bare
+    // aggregates, arity differences, REGEXP, MATCH) are rejected under .Strict
+    // (CREATE TABLE) but deferred per-column under .DeferUnsupported (open_rw),
+    // charging retained memory for every deferred slot.
     for udf in [
-        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (custom_udf(1)))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (uuid()))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (ulid()))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (sqlite_source_id()))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (jsonb_object('a', 1)))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (my_udf(1)))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (my_udf(1, 2)))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok INT DEFAULT (count(*)))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok INT DEFAULT (length(1, 2)))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (strftime()))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT (json_extract('{}')))",
         "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('a' REGEXP 'b'))",
         "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('a' MATCH 'b'))",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, tok TEXT DEFAULT ('a' REGEXP 'b' ESCAPE '!'))",
     ] {
-        let d = write_table(udf)?
-        let retained = 0u64
-        assert (try ss_default_exprs(d.table, true, mut retained)) is .Err(.Unsupported)
-        let deferred = ss_default_exprs(d.table, false, mut retained)?
+        assert (try write_table(udf)) is .Err(_)
+        let d = write_table_with_key_mode(udf, default_hash_key(), .DeferUnsupported)?
+        let retained_strict = 0u64
+        assert (try ss_default_exprs(d.table, .Strict, mut retained_strict)) is .Err(_)
+        let retained_defer = 0u64
+        let deferred = ss_default_exprs(d.table, .DeferUnsupported, mut retained_defer)?
         assert deferred.len() == 1 && deferred[0].col == 1 && deferred[0].state is .Unsupported
+        assert retained_defer > 0u64
     }
+    let _ = bind_view("CREATE VIEW v_re AS SELECT ('a' REGEXP 'b' ESCAPE '!')")?
 }

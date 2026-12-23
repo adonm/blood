@@ -506,7 +506,7 @@ priv fn target_uses_clock(cat: Catalog, target: ChangeTarget) -> bool {
         if query_uses_clock(chk) { return true }
     }
     for def in cat.tables[tid.raw].defaults {
-        if def.state is .Ready(dq) && query_uses_clock(dq) { return true }
+        if def.state is .Ready(dq) && query_uses_clock(dq.view()) { return true }
     }
     if cat.objects is .Some(objects) {
         for rule in objects.triggers {
