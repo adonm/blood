@@ -537,10 +537,23 @@ priv struct ChanParkNode {
 
 priv fn chan_park_node_addr(n: ChanParkNode) -> u64 = @intrinsic("atomic_addr");
 
-/// Stack-pinned `TLS_UNWIND_CLEANUP_HEAD` helpers? Note: `chan_job_parts` returns a pointer to the
+/// Stack-pinned `TLS_UNWIND_CLEANUP_HEAD` helpers. `chan_job_parts` returns a pointer to the
 /// closure's stack-allocated capture environment, so the `chan_job_parts` call MUST stay in the
 /// frame that owns `node` (never in a helper that returns before `unwind_cleanup_pop`).
-/// [[chan_park_node_leave]] unlinks `node` and performs the at-most-once decrement on normal exit.
+/// [[chan_park_node_unwind]] runs inside that unwind closure to release the waiter slot and relay
+/// one wake to any remaining parked sibling; [[chan_park_node_leave]] unlinks `node` and performs
+/// the at-most-once decrement on normal exit.
+priv fn chan_park_node_unwind(armed_at: u64, word: u64, seq_word: u64) {
+    let (_, swapped): (u32, bool) = std.rt.atomic_cas_at<u32>(armed_at, 1u32, 0u32, Ordering.AcqRel, Ordering.Acquire);
+    if swapped {
+        let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(word, CHAN_WAIT_PARK_INC, Ordering.AcqRel);
+        if prev >= (CHAN_WAIT_PARK_INC << 1u32) {
+            let _ = std.rt.atomic_fetch_add_at<u32>(seq_word, 1u32, Ordering.Release);
+            std.rt.wake_one_u32_raw(seq_word);
+        }
+    }
+}
+
 priv fn chan_park_node_leave(node: ChanParkNode, pushed: bool, cleanup_env: u64, word: u64) {
     let node_at: u64 = chan_park_node_addr(node);
     let armed_at: u64 = atomic_addr_of(node.armed);
@@ -576,16 +589,7 @@ priv fn chan_with_park_slot<R: ?Discard>(a: ChanAddrs, body: |u32| -> R from {})
     let armed_at: u64 = atomic_addr_of(node.armed);
     let cleanup_env: u64 = 0u64;
     let pushed: bool = false;
-    let (ccode, cenv, cpay) = chan_job_parts(|| -> () {
-        let (_, swapped): (u32, bool) = std.rt.atomic_cas_at<u32>(armed_at, 1u32, 0u32, Ordering.AcqRel, Ordering.Acquire);
-        if swapped {
-            let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(wp, CHAN_WAIT_PARK_INC, Ordering.AcqRel);
-            if prev >= (CHAN_WAIT_PARK_INC << 1u32) {
-                let _ = std.rt.atomic_fetch_add_at<u32>(ne, 1u32, Ordering.Release);
-                std.rt.wake_one_u32_raw(ne);
-            }
-        }
-    });
+    let (ccode, cenv, cpay) = chan_job_parts(|| -> () { chan_park_node_unwind(armed_at, wp, ne) });
     if ccode != 0u64 {
         cleanup_env = if cpay == 0u64 { 0u64 } else { cenv };
         std.rt.unwind_cleanup_push(node_at, ccode, cleanup_env);
@@ -1311,16 +1315,7 @@ priv fn chan_send_park_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, m
     let armed_at: u64 = atomic_addr_of(node.armed);
     let cleanup_env: u64 = 0u64;
     let pushed: bool = false;
-    let (ccode, cenv, cpay) = chan_job_parts(|| -> () {
-        let (_, swapped): (u32, bool) = std.rt.atomic_cas_at<u32>(armed_at, 1u32, 0u32, Ordering.AcqRel, Ordering.Acquire);
-        if swapped {
-            let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(fwp, CHAN_WAIT_PARK_INC, Ordering.AcqRel);
-            if prev >= (CHAN_WAIT_PARK_INC << 1u32) {
-                let _ = std.rt.atomic_fetch_add_at<u32>(nf, 1u32, Ordering.Release);
-                std.rt.wake_one_u32_raw(nf);
-            }
-        }
-    });
+    let (ccode, cenv, cpay) = chan_job_parts(|| -> () { chan_park_node_unwind(armed_at, fwp, nf) });
     if ccode != 0u64 {
         cleanup_env = if cpay == 0u64 { 0u64 } else { cenv };
         std.rt.unwind_cleanup_push(node_at, ccode, cleanup_env);
@@ -1336,15 +1331,15 @@ priv fn chan_send_park_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, m
 priv fn chan_send_try_or_park<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, seq: u32, move item: T) -> (std.Result<(), SendError<T>>, bool) {
     if rp != 0 { std.sync.fence(Ordering.SeqCst) }
     match chan_try_send<T>(a, rp, move item) {
-        std.Result.Err { error } => match error {
-            SendError.Full { item: back } => {
+        .Err { error } => match error {
+            .Full { item: back } => {
                 if !std.rt.park_cancel(a.nf, seq, .None) {
-                    (std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } }, true)
+                    (.Err { error: .Closed { item: back } }, true)
                 } else {
-                    (std.Result<(), SendError<T>>.Err { error: SendError<T>.Full { item: back } }, false)
+                    (.Err { error: .Full { item: back } }, false)
                 }
             }
-            SendError.Closed { item: back } => (std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } }, false),
+            .Closed { item: back } => (.Err { error: .Closed { item: back } }, false),
         },
         ok => (ok, false),
     }
@@ -1405,10 +1400,10 @@ priv fn chan_send_full<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move r
         // consumed by a cancelled sender passes cleanly to a sibling still parked on `not_full`.
         if relay { chan_signal_room(a) }
         match move res {
-            std.Result.Ok { .. } => break std.Result<(), SendError<T>>.Ok { value: () },
-            std.Result.Err { error } => match error {
-                SendError.Full { item: back } => continue(back, chan_can_spin()),
-                SendError.Closed { item: back } => break std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } },
+            .Ok { .. } => break .Ok { value: () },
+            .Err { error } => match error {
+                .Full { item: back } => continue(back, chan_can_spin()),
+                .Closed { item: back } => break .Err { error: .Closed { item: back } },
             },
         }
     }

@@ -3962,6 +3962,17 @@ test "Channel<u64>: cancelled parked sender decrements full_wake_pending and rel
                     std.rt.atomic_store_at<u32>(soa, 1u32, Ordering.Release);
                 }
             };
+            // Wait until sibling is parked and asleep before entering the timed-out send, then
+            // ensure both are registered and wait a moment so the cancelled sender's relay fires
+            // strictly before any follow-up recv (and verify `not_full` seq increments on cancel).
+            let t0: u64 = 0u64;
+            loop {
+                if (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAIT_PARK_MASK) >= CHAN_WAIT_PARK_INC || t0 >= 500u64 { break () }
+                t0 = t0 + 1u64;
+                chan_settle(addrs, 1_000_000u64);
+            }
+            chan_settle(addrs, 2_000_000u64);
+            let seq_before = chan_not_full_seq<u64>(ch);
             let timed_out = try {
                 with_timeout(std.time.millis(30)) {
                     let _ = ch.send(55u64);
@@ -3974,11 +3985,19 @@ test "Channel<u64>: cancelled parked sender decrements full_wake_pending and rel
             // Wait until the cancelled sender has left its park slot and only sibling remains.
             let tries: u64 = 0u64;
             loop {
-                if std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == CHAN_WAIT_PARK_INC || tries >= 500u64 { break () }
+                if (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAIT_PARK_MASK) == CHAN_WAIT_PARK_INC || tries >= 500u64 { break () }
                 tries = tries + 1u64;
                 chan_settle(addrs, 1_000_000u64);
             }
             assert (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAIT_PARK_MASK) == CHAN_WAIT_PARK_INC;
+            // Wait briefly for the cancelled sender's relay to bump `not_full` without calling recv.
+            let tr: u64 = 0u64;
+            loop {
+                if chan_not_full_seq<u64>(ch) != seq_before || tr >= 200u64 { break () }
+                tr = tr + 1u64;
+                chan_settle(addrs, 1_000_000u64);
+            }
+            assert chan_not_full_seq<u64>(ch) != seq_before;
             let a = try { ch.recv()? } catch { ChannelClosed {} => 0u64 };
             assert a == 7u64;
             std.tasks.Task.join_ok(move sibling);
@@ -4000,6 +4019,7 @@ test "Channel<u64>: bounded direct ChanWait handoff relays room to a parked sibl
     let fwp_a: u64 = addrs.fwp;
     // Demote to the locked queue (via a temporary waiter) and fill the single slot.
     let w0 = tw_alloc(1u32);
+    defer { std.rt.cell_free(w0) };
     assert chan_wait_register<u64>(p, w0) == CHAN_WAIT_LINKED;
     assert chan_wait_unregister<u64>(p, w0) == CHAN_WAIT_IDLE;
     assert ch.try_send(10u64).is_ok();
@@ -4013,13 +4033,13 @@ test "Channel<u64>: bounded direct ChanWait handoff relays room to a parked sibl
             };
             let tries: u64 = 0u64;
             loop {
-                if std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) >= CHAN_WAIT_PARK_INC || tries >= 500u64 { break () }
+                if (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAIT_PARK_MASK) >= CHAN_WAIT_PARK_INC || tries >= 500u64 { break () }
                 tries = tries + 1u64;
                 chan_settle(addrs, 1_000_000u64);
             }
             assert (std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) & CHAN_WAIT_PARK_MASK) == CHAN_WAIT_PARK_INC;
-            // Register a linked waiter while the channel is empty by popping 10 while s1 is parked
-            // (hold the queue lock only to link w1 right after popping 10 and resetting nothing).
+            // Give s1 time to enter `park_cancel` so the hand-off relay wakes a truly parked sender.
+            chan_settle(addrs, 5_000_000u64);
             let seq_before = chan_not_full_seq<u64>(ch);
             // Pop 10 directly under lock without signalling (simulating a wake consumed by a second
             // sender that arrives after a `wait_any` waiter links on the now-empty bounded queue).
