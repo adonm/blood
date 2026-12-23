@@ -2690,3 +2690,115 @@ test "emit_ir_local_inputs matches whole-file guards and directives without allo
         assert got.len() == 1u64 && got[0u64].path == "x.h" && got[0u64].guarded
     }
 }
+
+test "emit_ir: bootstrap.ps1 probes clang_rt.builtins and consumes manifest native-lib entries" {
+    for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let ps1 = emit_ir_bootstrap_ps1(triple)
+        assert ps1.contains("native-lib: *")
+        assert ps1.contains("$$_.Substring(12).Trim()")
+        assert ps1.contains("$$sysLibs -notcontains $$_")
+        assert ps1.contains("if ($$nativeLibs.Count -gt 0) { $$sysLibs = @($$nativeLibs) + @($$sysLibs) }")
+        assert ps1.contains("$$rtArch = if ($$target -like 'aarch64*' -or $$target -like '*-arm64') { 'aarch64' } elseif ($$target -like 'x86_64*' -or $$target -like '*-x64') { 'x86_64' } else { $$hostArch }")
+        assert ps1.contains("(& $$cc --print-resource-dir 2>$$null | Select-Object -First 1)")
+        assert ps1.contains("Join-Path $$resDir.Trim() \"lib\\windows\\clang_rt.builtins-$$rtArch.lib\"")
+        assert ps1.contains("if (Test-Path -LiteralPath $$rtBuiltins) { $$sysLibs += $$rtBuiltins }")
+    }
+}
+
+test "emit_ir: emit_ir_files records deduplicated native-lib entries, skips optional deplibs, and rejects invalid libs before writing" {
+    provide { std.os.Libc } {
+        let u = EmittedUnit { name: "main", ir: "; shard\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "abcd", shared: [] }
+        let cc = CcIdentity {
+            version: "clang 21",
+            target: "x86_64-pc-windows-msvc",
+            flags: ["-O3", "-fms-runtime-lib=dll", "--target=x86_64-pc-windows-msvc"],
+        }
+        let disk = blood.drive_core.mem_files()
+        let spec = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs {
+                libs: ["d3d12", "dxgi", "dwrite", "d3d12", "optional=wayland-client", "user32"],
+            },
+        }
+        let man = "schema: b2.seed.ir.v1\ntarget: x86_64-pc-windows-msvc\n"
+        let rep = emit_ir_files(mut disk, "out-win", "x86_64-pc-windows-msvc", cc, spec, mut man, [u.clone()])?
+        assert rep.shards == 1u64 && rep.native_sources == 0u64
+        let man_txt = std.bytes.to_str(blood.drive_core.disk_read(mut disk, "out-win/MANIFEST.txt")?.view_of())?
+        assert man_txt.contains("native-lib: d3d12\nnative-lib: dxgi\nnative-lib: dwrite\nnative-lib: user32\n")
+        assert emit_ir_test_count_prefix(man_txt, "native-lib: ") == 4u64
+        assert !man_txt.contains("wayland-client")
+
+        let bad_libs: Vec<str> = [
+            "",
+            "-lfoo",
+            "@resp.txt",
+            "/abs/lib",
+            "\\unc\\lib",
+            ":libfoo.a",
+            "foo bar",
+            "foo\nnative-src: evil.c 1 00",
+            "optional=",
+            "optional=-bad",
+            "optional=optional=foo",
+            "optional=foo bar",
+        ]
+        for bad in bad_libs {
+            let mem = blood.drive_core.mem_files()
+            let bad_man = "schema: b2.seed.ir.v1\ntarget: x86_64-pc-windows-msvc\n"
+            let refused: bool = try {
+                let _ = emit_ir_files(
+                    mut mem,
+                    "out-bad",
+                    "x86_64-pc-windows-msvc",
+                    cc,
+                    NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: [bad.clone()] } },
+                    mut bad_man,
+                    [u.clone()],
+                )?
+                false
+            } catch {
+                EmitFault.BodyGap { item, reason } => item == "libs" && reason.contains("refused native lib entry")
+                other => fail other
+            }
+            assert refused
+            assert !emit_ir_disk_has(mut mem, "out-bad/MANIFEST.txt")?
+            assert !emit_ir_disk_has(mut mem, "out-bad/bootstrap.sh")?
+            assert !emit_ir_disk_has(mut mem, "out-bad/bootstrap.ps1")?
+            assert !emit_ir_disk_has(mut mem, "out-bad/0000-main.ll")?
+        }
+    }
+}
+
+test "emit_ir: bootstrap.sh passes manifest native-lib entries in order before -lm without duplicating -lm" {
+    let sh = emit_ir_bootstrap()
+    assert sh.contains("\"native-lib: \"*)")
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("emit-ir-native-libs")?
+        defer { std.os.remove_all(dir) ?? () }
+        let mock_cc = "$dir/mock-cc"
+        emit_ir_test_write_mock_cc(mock_cc)?
+        let sdisk = blood.drive_core.system_disk()
+        let cc = CcIdentity { version: "mock", target: "x86_64-unknown-linux-gnu", flags: ["-O3"] }
+        let u = EmittedUnit { name: "main", ir: "; shard\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "abcd", shared: [] }
+
+        let man1 = "schema: b2.seed.ir.v1\ntarget: x86_64-unknown-linux-gnu\ncc-path: $mock_cc\ncflags: -O3\n"
+        let spec1 = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs {
+                libs: ["m", "pthread", "optional=wayland-client", "rt", "pthread"],
+            },
+        }
+        let _ = emit_ir_files(mut sdisk, "$dir/out1", "x86_64-unknown-linux-gnu", cc, spec1, mut man1, [u.clone()])?
+        let log1 = emit_ir_test_run_bootstrap("$dir/out1/bootstrap.sh", "$dir/log1", .None)?
+        assert log1.len() == 2u64
+        assert log1[1] == "argc=6 [-o] [blood0] [.obj/0000-main.ll.o] [-lpthread] [-lrt] [-lm]"
+
+        let man2 = "schema: b2.seed.ir.v1\ntarget: x86_64-unknown-linux-gnu\ncc-path: $mock_cc\ncflags: -O3\n"
+        let spec2 = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs { libs: ["m"] },
+        }
+        let _ = emit_ir_files(mut sdisk, "$dir/out2", "x86_64-unknown-linux-gnu", cc, spec2, mut man2, [u])?
+        let log2 = emit_ir_test_run_bootstrap("$dir/out2/bootstrap.sh", "$dir/log2", .None)?
+        assert log2.len() == 2u64
+        assert log2[1] == "argc=4 [-o] [blood0] [.obj/0000-main.ll.o] [-lm]"
+    }
+}

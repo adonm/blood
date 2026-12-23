@@ -7,9 +7,10 @@ namespace blood.emit;
 pub struct EmitIrReport { out_dir: str, shards: u64, native_sources: u64 = 0u64 }
 
 /// `MANIFEST.txt`'s clang and cflags compile one object per shard (and any staged native C source)
-/// it lists, then `blood0` (preserving the last macOS `--target=` flag from `cflags:` so the link
-/// keeps the exported deployment target even when `MACOSX_DEPLOYMENT_TARGET` is unset), with `sh`,
-/// `sed` and `xargs`, so a stale `.ll` the run left behind never reaches the link.
+/// it lists, then link `blood0` with any `native-lib:` package libraries (preserving the last macOS
+/// `--target=` flag from `cflags:` so the link keeps the exported deployment target even when
+/// `MACOSX_DEPLOYMENT_TARGET` is unset), with `sh`, `sed` and `xargs`, so a stale `.ll` the run
+/// left behind never reaches the link.
 priv fn emit_ir_bootstrap() -> str {
     let out = "#!/bin/sh\n# Rebuild blood0 from these NNNN-<shard>.ll (and native C) files: clang alone, no blood.\nset -eu\n"
     out.push("cd \"$$(dirname \"$$0\")\"\nCC=$${CC:-$$(sed -n 's/^cc-path: //p' MANIFEST.txt)}\n[ -n \"$$CC\" ] && command -v \"$$CC\" >/dev/null 2>&1 || CC=clang\nexport CC\n")
@@ -27,7 +28,13 @@ priv fn emit_ir_bootstrap() -> str {
     out.push("                out=$$(printf '.obj/native-%04d.o' \"$$ni\")\n")
     out.push("                \"$$CC\" -c $$cur_flags \"$$c\" -o \"$$out\"\n")
     out.push("                ;;\n        esac\n    done < MANIFEST.txt\n)\n")
-    out.push("\"$$CC\" $${LINK_TARGET:+\"$$LINK_TARGET\"} -o blood0 .obj/*.o -lm\necho \"bootstrap: linked blood0 from $$(ls .obj/*.o | wc -l) objects\"\n")
+    out.push("set --\nwhile IFS= read -r line || [ -n \"$$line\" ]; do\n")
+    out.push("    case \"$$line\" in\n")
+    out.push("        \"native-lib: \"*)\n")
+    out.push("            lib=$${line#\"native-lib: \"}\n")
+    out.push("            if [ -n \"$$lib\" ] && [ \"$$lib\" != \"m\" ]; then set -- $${1+\"$$@\"} \"-l$$lib\"; fi\n")
+    out.push("            ;;\n    esac\ndone < MANIFEST.txt\n")
+    out.push("\"$$CC\" $${LINK_TARGET:+\"$$LINK_TARGET\"} -o blood0 .obj/*.o $${1+\"$$@\"} -lm\necho \"bootstrap: linked blood0 from $$(ls .obj/*.o | wc -l) objects\"\n")
     out
 }
 
@@ -58,9 +65,10 @@ priv fn emit_ir_bootstrap_res() -> Vec<u8> {
 /// `native-src:` C file listed in `MANIFEST.txt` with up to `BLOOD_JOBS` (else one per CPU)
 /// `clang.exe` processes, stopping the rest when one fails, and links `blood0.exe` in manifest
 /// order via an `@objects.rsp` response file plus `blood0.res`, using properly quoted PowerShell
-/// splat arrays for the canonical Windows release flags, `--target=$target`, and system libraries
-/// from `blood.drive_core.link_win_bootstrap_args`. Runs in Windows PowerShell 5.1 and PowerShell 7,
-/// and returns the caller to its own directory.
+/// splat arrays for the canonical Windows release flags, `--target=$target`, manifest `native-lib:`
+/// package libraries, system libraries from `blood.drive_core.link_win_bootstrap_args`, and
+/// `lib\windows\clang_rt.builtins-<arch>.lib` from `& $cc --print-resource-dir` when present.
+/// Runs in Windows PowerShell 5.1 and PowerShell 7, and returns the caller to its own directory.
 pub fn emit_ir_bootstrap_ps1(target: str) -> str {
     let (link_flags, sys_libs) = blood.drive_core.link_win_bootstrap_args(cc_target_or_host(target))
     link_flags.push("-Wl,/MANIFEST:NO")
@@ -166,7 +174,18 @@ pub fn emit_ir_bootstrap_ps1(target: str) -> str {
     out.push("    $$linkFlags = $flags_arr\n")
     out.push("    if ($$target) { $$linkFlags += \"--target=$$target\" }\n")
     out.push("    $$sysLibs = $libs_arr\n")
+    out.push("    $$nativeLibs = @($$manifest | ForEach-Object { if ($$_ -like 'native-lib: *') { $$l = $$_.Substring(12).Trim(); if ($$l) { \"-l$$l\" } } } | Where-Object { $$sysLibs -notcontains $$_ })\n")
+    out.push("    if ($$nativeLibs.Count -gt 0) { $$sysLibs = @($$nativeLibs) + @($$sysLibs) }\n")
     out.push("    $$hostArch = if ($$env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $$env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'aarch64' } else { 'x86_64' }\n")
+    out.push("    $$rtArch = if ($$target -like 'aarch64*' -or $$target -like '*-arm64') { 'aarch64' } elseif ($$target -like 'x86_64*' -or $$target -like '*-x64') { 'x86_64' } else { $$hostArch }\n")
+    out.push("    try {\n")
+    out.push("        $$LASTEXITCODE = 0\n")
+    out.push("        $$resDir = (& $$cc --print-resource-dir 2>$$null | Select-Object -First 1)\n")
+    out.push("        if ($$LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($$resDir)) {\n")
+    out.push("            $$rtBuiltins = Join-Path $$resDir.Trim() \"lib\\windows\\clang_rt.builtins-$$rtArch.lib\"\n")
+    out.push("            if (Test-Path -LiteralPath $$rtBuiltins) { $$sysLibs += $$rtBuiltins }\n")
+    out.push("        }\n")
+    out.push("    } catch { }\n")
     out.push("    $$isCross = ($$target -like 'aarch64*' -and $$hostArch -ne 'aarch64') -or ($$target -like 'x86_64*' -and $$hostArch -ne 'x86_64')\n")
     out.push("    $$savedLib = $$env:LIB\n")
     out.push("    if ($$isCross -and $$env:LIB) { Remove-Item Env:LIB -ErrorAction SilentlyContinue }\n")
@@ -183,9 +202,43 @@ pub fn emit_ir_bootstrap_ps1(target: str) -> str {
     out
 }
 
+/// Validate and deduplicate package FFI `libs` for `MANIFEST.txt`'s `native-lib:` lines,
+/// skipping valid `optional=<name>` ELF `.deplibs` allowlist entries (matching `link_plan_args`)
+/// and rejecting malformed `optional=` entries, empty names, whitespace/control characters, and
+/// leading flag/path prefixes before touching `out_dir`.
+priv fn emit_ir_native_libs(libs: Vec<str>) -> Vec<str> fails { EmitFault } {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for lib in libs {
+        if lib.starts_with("optional=") {
+            let .Some(inner) = blood.drive_core.link_optional_lib_name(lib) else {
+                fail EmitFault.BodyGap { item: "libs", reason: "refused native lib entry `$lib`" }
+            }
+            if inner.starts_with("optional=") || emit_ir_has_ws_or_ctrl(inner) {
+                fail EmitFault.BodyGap { item: "libs", reason: "refused native lib entry `$lib`" }
+            }
+            continue
+        }
+        if emit_ir_has_ws_or_ctrl(lib)
+            || lib.starts_with("-")
+            || lib.starts_with("@")
+            || lib.starts_with("/")
+            || lib.starts_with("\\")
+            || lib.starts_with(":")
+        {
+            fail EmitFault.BodyGap { item: "libs", reason: "refused native lib entry `$lib`" }
+        }
+        if seen.insert(lib.clone()) {
+            out.push(lib.clone())
+        }
+    }
+    out
+}
+
 priv fn emit_ir_files(mut disk: blood.drive_core.Disk, out_dir: str, target: str, cc: CcIdentity, link: NativeLinkSpec, mut man: str, units: Vec<EmittedUnit>) -> EmitIrReport needs { std.os.Libc } fails { EmitFault } {
-    // Validate flags, unit uniqueness, and every native input in memory before touching `out_dir`.
+    // Validate flags, libs, unit uniqueness, and every native input in memory before touching `out_dir`.
     let plan = emit_ir_prepare_native(mut disk, link)?
+    let native_libs = emit_ir_native_libs(link.inputs.libs)?
     let by_name = Map.new<str, u64>()
     for i in 0..units.len() {
         let uname = units[i].name
@@ -230,6 +283,9 @@ priv fn emit_ir_files(mut disk: blood.drive_core.Disk, out_dir: str, target: str
     for name in blood.drive_core.disk_names(mut disk, out_dir, ".ll") { if name.len >= 8 && name.ends_with(".ll") && name.byte(4) == '-' && for i in 0..4 { if !(name.byte(i) >= '0' && name.byte(i) <= '9') { break false } } else { true } { blood.drive_core.disk_remove(mut disk, "$out_dir/$name") } }
     emit_ir_write_native(mut disk, out_dir, collected.files)?
     man.push(native_man)
+    for lib in native_libs {
+        man.push("native-lib: $lib\n")
+    }
     for k in 0..names.len() {
         let .Some(ui) = by_name.lookup(names[k]) else { continue }
         let u = units[ui]
@@ -276,6 +332,7 @@ pub fn emit_cc_digest_portable(cc_path: str, target: str, purpose: blood.drive_c
 /// receipt hit can never hide a shard from the manifest or hand back an empty `.ll`.
 pub fn emit_ir_export(mut disk: blood.drive_core.Disk, move prog: blood.query.ClosedBundle, emitter: compiler.UnitEmitterId, entry: str, target: str, out_dir: str, link: NativeLinkSpec) -> EmitIrReport needs { std.os.Libc } fails { EmitFault } {
     let _ = emit_ir_prepare_native(mut disk, link)?
+    let _ = emit_ir_native_libs(link.inputs.libs)?
     let cc_path = blood.drive_core.cc_program()
     let purpose = blood.drive_core.EmitPurpose.Release
     let cc = cc_identity_from_digest(emit_cc_digest_portable(cc_path, prog.target, purpose)?)
