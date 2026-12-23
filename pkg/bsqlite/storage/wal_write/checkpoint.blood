@@ -195,9 +195,10 @@ priv fn passive_index_current(mut p: Pager, gen: Generation, frames: u32) -> boo
     pub.salt1 == gen.header.salt1 && pub.salt2 == gen.header.salt2 && pub.end == frames
 }
 
-/// Shared-writer checkpoint implementing SQLite's lock protocol:
-priv fn ww_revert_created_wal(mut p: Pager, log: WalState, created_wal: bool) {
-    if !created_wal { return }
+/// Revert `log` back to `.Inherited` / `.Unknown` when `begin_generation_until`
+/// fails after attaching a newly created or peer-adopted `-wal`, so a retry on
+/// the same handle still drains the inode and parent directory.
+priv fn ww_revert_attached_wal(mut p: Pager, log: WalState) {
     let back = log
     back.handoff = .Inherited
     back.stable = .Unknown
@@ -571,7 +572,7 @@ priv fn change_mode_until(mut p: Pager, to: MainMode, mut config: Settings, dead
     if p.lease.access is .SharedWriter && p.files.wal is .None {
         adopt_live_wal_sidecar(mut p)?
     }
-    check_lease_names(p)?
+    ww_check_lease_names_allow_new_wal(p)?
     if journal_mode(header(p)) == to { return }
     let upgraded = false
     let owned_write = false

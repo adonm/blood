@@ -1,26 +1,45 @@
 /// `bsqlite` pager sidecar adoption, `PageMemo`, and empty-evidence helpers.
 namespace bsqlite;
 
+priv fn sidecar_open_how(p: Pager) -> std.sys.OpenHow {
+    if p.lease.access is .Reader { .Read } else { .ReadWrite }
+}
+
+/// True when `p` is a named live WAL lease with no `-wal` descriptor attached yet,
+/// so a peer-created `-wal` beside `main` and `-shm` may be adopted.
+priv fn can_adopt_live_wal(p: Pager) -> bool {
+    p.files.wal is .None && p.lease.scope is .Named && p.snap.base is .Wal && p.lease.guard is .Live
+}
+
+/// Verify `st` refers to a regular file whose identity is distinct from `main`
+/// and every already-held sidecar, then open `name` via `guard_open_existing`.
+priv fn open_distinct_sidecar(p: Pager, name: str, st: std.sys.Stat) -> FileRef needs { std.sys.Fs } fails { Error } {
+    if !has_file_identity(st) { fail Error.Io }
+    let .Some(id) = st.file_id() else { fail Error.Io }
+    let .Some(main) = p.files.main else { fail Error.Busy }
+    if id == main.id { fail Error.Io }
+    if p.files.wal is .Some(wal) && id == wal.id { fail Error.Io }
+    if p.files.shm is .Some(shm) && id == shm.id { fail Error.Io }
+    if p.files.journal is .Some(j) && id == j.id { fail Error.Io }
+    guard_open_existing(name, sidecar_open_how(p), st)?
+}
+
 /// Open newly created sidecars a peer added after this lease was pinned. The
 /// first WAL created by another WAL-mode connection appears while an already
 /// open peer still has no -wal descriptor; refresh adopts it under the index
-/// locks already held for the snapshot.
+/// locks already held for the snapshot. Callers invoke `check_adoption_names`
+/// first so a renamed database returns `Busy` without poisoning.
 priv fn adopt_new_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    let how: std.sys.OpenHow = if p.lease.access is .Reader { .Read } else { .ReadWrite }
     if p.files.wal is .None {
-        let wal = regular_stat(p.files.wal_name)?
-        if wal is .Some(w) {
-            if !has_file_identity(w) { fail Error.Io }
-            p.files.wal = .Some(guard_open_existing(p.files.wal_name, how, w)?)
+        if regular_stat(p.files.wal_name)? is .Some(w) {
+            p.files.wal = .Some(open_distinct_sidecar(p, p.files.wal_name, w)?)
         }
     }
     // A live pin is WAL presence: a journal named beside it belongs to another owner.
     if p.lease.guard is .Live { return }
     if p.files.journal is .None {
-        let journal = regular_stat(p.files.journal_name)?
-        if journal is .Some(j) {
-            if !has_file_identity(j) { fail Error.Io }
-            p.files.journal = .Some(guard_open_existing(p.files.journal_name, how, j)?)
+        if regular_stat(p.files.journal_name)? is .Some(j) {
+            p.files.journal = .Some(open_distinct_sidecar(p, p.files.journal_name, j)?)
         }
     }
 }
@@ -39,18 +58,11 @@ priv fn check_adoption_names(p: Pager) needs { std.sys.Fs } fails { Error } {
 /// without advancing the published `-shm` header). No-op once `p.files.wal` is
 /// attached.
 priv fn adopt_live_wal_sidecar(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    if p.files.wal is .Some { return }
-    if !(p.lease.scope is .Named) || !(p.snap.base is .Wal) { return }
-    if !(p.lease.guard is .Live) { return }
+    if !can_adopt_live_wal(p) { return }
     let .Some(w) = regular_stat(p.files.wal_name)? else { return }
     if !has_file_identity(w) { fail Error.Io }
     check_adoption_names(p)?
-    let .Some(main) = p.files.main else { fail Error.Busy }
-    if w.file_id() == .Some(main.id) { fail Error.Io }
-    if p.files.shm is .Some(shm) && w.file_id() == .Some(shm.id) { fail Error.Io }
-    if p.files.journal is .Some(j) && w.file_id() == .Some(j.id) { fail Error.Io }
-    let how: std.sys.OpenHow = if p.lease.access is .Reader { .Read } else { .ReadWrite }
-    p.files.wal = .Some(guard_open_existing(p.files.wal_name, how, w)?)
+    p.files.wal = .Some(open_distinct_sidecar(p, p.files.wal_name, w)?)
 }
 
 /// Discard the old snapshot, reopen it through open_base under the caller's
