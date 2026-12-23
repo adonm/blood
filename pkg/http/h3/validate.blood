@@ -302,7 +302,7 @@ pub fn validate_request_headers(headers: Vec<Header>, allow_extended_connect: bo
                 has_path = true
                 path_val = vb.clone()
             } else if std.bytes.eq(nb, ":protocol") {
-                if !allow_extended_connect || has_protocol || !http.is_valid_protocol(vb) {
+                if !allow_extended_connect || has_protocol || !is_valid_method(vb) {
                     fail Error.MessageError { detail: "invalid or unsupported :protocol pseudo-header" }
                 }
                 has_protocol = true
