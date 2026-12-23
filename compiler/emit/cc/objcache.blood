@@ -7,13 +7,7 @@ namespace blood.emit;
 /// changes to [[emit_ir_with_size_attr]] invalidate cached size-tier objects on every backend
 /// without moving `-O0`..`-O3` keys.
 priv fn emit_obj_key(cc: CcIdentity, bytes_hex: str) -> compiler.DefHash {
-    let last_opt = ""
-    for f in cc.flags {
-        if f == "-O0" || f == "-O1" || f == "-O2" || f == "-O3" || f == "-Os" || f == "-Oz" {
-            last_opt = f.clone()
-        }
-    }
-    if last_opt == "-Os" || last_opt == "-Oz" {
+    if libllvm_level_is_size(emit_flags_opt_level(cc.flags.view_of())) {
         let tagged = CcIdentity { version: "${cc.version} $EMIT_SIZE_RECIPE", ..cc.clone() }
         compiler.derive_key("blood.unit.obj.v4", tagged, bytes_hex)
     } else {

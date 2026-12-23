@@ -158,32 +158,43 @@ priv fn emit_define_is_cold(ir: str, from: u64, to: u64) -> bool {
 /// (`define ... (...) cold noinline #0 {`). Parentheses nest (`dereferenceable(8)`,
 /// `memory(none)`) and `"..."` strings are skipped, so no parameter attribute, quoted name or string
 /// attribute reads as one, and a line whose parameter list never closes is not cold.
-priv fn emit_define_has_cold_attr(ir: str, from: u64, to: u64) -> bool {
-    let depth: u64 = 0u64
-    let closed: bool = false
-    let quoted: bool = false
-    let i: u64 = emit_define_at(ir, from, to)
-    while i < to {
+/// The function-attribute span `(start, end)` on a `define` line `from..to` — strictly after the
+/// parameter list's closing `)` and before the body's `{` or a line-ending `;` comment — skipping
+/// nested `()` and `"..."` strings. Returns `.None` if the parameter list never closes or is
+/// unbalanced before `{`/`;`. Shared by [[emit_define_has_cold_attr]] and
+/// [[emit_ir_strip_size_inlines]].
+priv fn emit_define_attr_span(ir: str, from: u64, to: u64) -> Option<(u64, u64)> {
+    let depth = 0u64
+    let closed = false
+    let quoted = false
+    let start = 0u64
+    for i in emit_define_at(ir, from, to)..to {
         let b = ir.byte(i)
         if quoted {
-            if b == 34u8 { quoted = false }
-        } else if b == 34u8 {
+            if b == '"' { quoted = false }
+        } else if b == '"' {
             quoted = true
-        } else if b == 40u8 {
+        } else if b == ';' {
+            return if closed && depth == 0u64 { .Some((start, i)) } else { .None }
+        } else if b == '(' {
             depth = depth + 1u64
-        } else if b == 41u8 {
-            if depth == 0u64 { return false }
+        } else if b == ')' {
+            if depth == 0u64 { return .None }
             depth = depth - 1u64
-            if depth == 0u64 { closed = true }
-        } else if depth == 0u64 && b == 123u8 {
-            return false
-        } else if closed && depth == 0u64 && b == 32u8 && std.text.matches_at(ir, i + 1u64, "cold") {
-            let after = i + 5u64
-            if after >= to || ir.byte(after) == 32u8 || ir.byte(after) == 123u8 { return true }
+            if depth == 0u64 && !closed {
+                closed = true
+                start = i + 1u64
+            }
+        } else if depth == 0u64 && b == '{' {
+            return if closed { .Some((start, i)) } else { .None }
         }
-        i = i + 1u64
     }
-    false
+    if closed && depth == 0u64 { .Some((start, to)) } else { .None }
+}
+
+priv fn emit_define_has_cold_attr(ir: str, from: u64, to: u64) -> bool {
+    let .Some((s, e)) = emit_define_attr_span(ir, from, to) else { return false }
+    emit_attr_group_has_token(ir, s, e, "cold")
 }
 
 priv const EMIT_ATTR0_PREFIX: str = "attributes #0 = { "
@@ -199,31 +210,35 @@ priv fn emit_ir_next_attr0(ir: str, from: u64) -> u64 {
     if std.text.find_sub_in(ir, from, ir.len, "\nattributes #0 = { ") is .Some(at) { at + 1u64 } else { ir.len }
 }
 
-/// Whether the attribute group body `ir[from..to]` contains `tok` as a space- or tab-delimited
-/// unquoted attribute token.
-priv fn emit_attr_group_has_token(ir: str, from: u64, to: u64, tok: str) -> bool {
-    let quoted: bool = false
-    let i: u64 = from
-    while i < to {
+priv fn emit_is_hspace(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Byte offset of the first occurrence of `tok` in `ir[from..to]` as a top-level (depth-0),
+/// unquoted, space- or tab-delimited attribute token, or `.None`.
+priv fn emit_attr_find_token(ir: str, from: u64, to: u64, tok: str) -> Option<u64> {
+    let quoted = false
+    let depth = 0u64
+    for i in from..to {
         let b = ir.byte(i)
         if quoted {
-            if b == 34u8 { quoted = false }
-            i = i + 1u64
-            continue
-        }
-        if b == 34u8 {
+            if b == '"' { quoted = false }
+        } else if b == '"' {
             quoted = true
-            i = i + 1u64
-            continue
-        }
-        let at_start = i == from || ir.byte(i - 1u64) == 32u8 || ir.byte(i - 1u64) == 9u8
-        if at_start && i + tok.len <= to && std.text.matches_at(ir, i, tok) {
+        } else if b == '(' {
+            depth = depth + 1u64
+        } else if b == ')' {
+            if depth > 0u64 { depth = depth - 1u64 }
+        } else if depth == 0u64 && (i == from || emit_is_hspace(ir.byte(i - 1u64))) && i + tok.len <= to && std.text.matches_at(ir, i, tok) {
             let after = i + tok.len
-            if after == to || ir.byte(after) == 32u8 || ir.byte(after) == 9u8 { return true }
+            if after == to || emit_is_hspace(ir.byte(after)) { return .Some(i) }
         }
-        i = i + 1u64
     }
-    false
+    .None
+}
+
+/// Whether the attribute span `ir[from..to]` contains `tok` as a top-level, unquoted,
+/// space- or tab-delimited attribute token.
+priv fn emit_attr_group_has_token(ir: str, from: u64, to: u64, tok: str) -> bool {
+    emit_attr_find_token(ir, from, to, tok) is .Some(_)
 }
 
 /// Strips call-site `) alwaysinline` hints emitted for large-switch arms on `call fastcc` lines
@@ -270,87 +285,39 @@ priv fn emit_ir_strip_call_alwaysinline(ir: str) -> str {
     std.text.Builder.finish(move out)
 }
 
-/// The function-attribute span `(start, end)` on a `define` line `from..to` — strictly after the
-/// parameter list's closing `)` and before `{` — respecting nested `()` and `"..."` quotes.
-priv fn emit_define_attr_span(ir: str, from: u64, to: u64) -> Option<(u64, u64)> {
-    let depth: u64 = 0u64
-    let closed: bool = false
-    let quoted: bool = false
-    let start: u64 = 0u64
-    let i: u64 = emit_define_at(ir, from, to)
-    while i < to {
-        let b = ir.byte(i)
-        if quoted {
-            if b == 34u8 { quoted = false }
-        } else if b == 34u8 {
-            quoted = true
-        } else if b == 40u8 {
-            depth = depth + 1u64
-        } else if b == 41u8 {
-            if depth == 0u64 { return Option.None }
-            depth = depth - 1u64
-            if depth == 0u64 && !closed {
-                closed = true
-                start = i + 1u64
-            }
-        } else if depth == 0u64 && b == 123u8 {
-            return if closed { Option.Some((start, i)) } else { Option.None }
-        }
-        i = i + 1u64
-    }
-    if closed { Option.Some((start, to)) } else { Option.None }
-}
-
 /// Strip standalone `inlinehint` tokens from module-level `define` lines using attribute group
 /// `#0` (preserving `alwaysinline` so explicit `@inline(always)` forced annotations remain honored,
 /// along with `optnone`, `noinline`, and specialized target-feature groups such as `#3` SIMD
 /// helpers) so LLVM's `-Os`/`-Oz` size-cost model governs hinted inlining without relaxing forced
-/// annotations.
+/// annotations. (On `-Os`, LLVM treats `inlinehint` as raising the inlining threshold above
+/// `optsize`; on `-Oz`, `minsize` already suppresses `inlinehint`, leaving the output unchanged.)
 priv fn emit_ir_strip_size_inlines(ir: str) -> str {
-    let out: std.text.Builder = std.text.Builder.new()
-    let changed: bool = false
-    let copied: u64 = 0u64
-    let at: u64 = emit_ir_next_define(ir, 0u64)
+    let needle = "inlinehint"
+    if !ir.contains(needle) { return ir.clone() }
+    let out = std.text.Builder.new()
+    let changed = false
+    let copied = 0u64
+    let at = emit_ir_next_define(ir, 0u64)
     while at < ir.len {
         let eol = emit_ir_line_end(ir, at)
-        if emit_define_attr_span(ir, at, eol) is Option.Some((span_s, span_e))
+        if emit_define_attr_span(ir, at, eol) is .Some((span_s, span_e))
             && emit_attr_group_has_token(ir, span_s, span_e, "#0")
             && !emit_attr_group_has_token(ir, span_s, span_e, "optnone")
         {
-            let quoted: bool = false
-            let i: u64 = span_s
-            while i < span_e {
-                let b = ir.byte(i)
-                if quoted {
-                    if b == 34u8 { quoted = false }
-                    i = i + 1u64
-                    continue
+            let cur = span_s
+            while cur < span_e {
+                let .Some(hit) = emit_attr_find_token(ir, cur, span_e, needle) else { break }
+                let cut_s = hit
+                let cut_e = hit + needle.len
+                if cut_e < span_e && emit_is_hspace(ir.byte(cut_e)) { cut_e = cut_e + 1u64 }
+                else if cut_s > span_s && cut_s > copied && emit_is_hspace(ir.byte(cut_s - 1u64)) { cut_s = cut_s - 1u64 }
+                if !changed {
+                    out.reserve(ir.len)
+                    changed = true
                 }
-                if b == 34u8 {
-                    quoted = true
-                    i = i + 1u64
-                    continue
-                }
-                let at_start = i == span_s || ir.byte(i - 1u64) == 32u8 || ir.byte(i - 1u64) == 9u8
-                let tok_len: u64 = if at_start && i + 10u64 <= span_e && std.text.matches_at(ir, i, "inlinehint") {
-                    10u64
-                } else { 0u64 }
-                let after = i + tok_len
-                if tok_len > 0u64 && (after == span_e || ir.byte(after) == 32u8 || ir.byte(after) == 9u8) {
-                    let cut_s = i
-                    let cut_e = after
-                    if cut_e < span_e && ir.byte(cut_e) == 32u8 { cut_e = cut_e + 1u64 }
-                    else if cut_s > span_s && cut_s > copied && ir.byte(cut_s - 1u64) == 32u8 { cut_s = cut_s - 1u64 }
-                    if !changed {
-                        out.reserve(ir.len)
-                        changed = true
-                    }
-                    out.push_str_range(ir, copied, cut_s - copied)
-                    copied = cut_e
-                    i = cut_e
-                    continue
-                }
-                i = i + 1u64
+                out.push_str_range(ir, copied, cut_s - copied)
+                copied = cut_e
+                cur = cut_e
             }
         }
         if eol >= ir.len { break }

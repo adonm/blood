@@ -5245,17 +5245,28 @@ test "emit_ir_with_size_attr injects optsize/minsize on module-level #0 and stag
     let defs_oz = emit_ir_with_size_attr(defs, LIBLLVM_LEVEL_OZ)
     assert defs_oz.contains("define internal fastcc void @a() alwaysinline #0 {") && defs_oz.contains("define internal fastcc void @b() nofree #0 !dbg !7 {") && defs_oz.contains("attributes #0 = { minsize nounwind }")
     assert emit_ir_with_size_attr("define void @f() #0 inlinehint inlinehint{\n  ret void\n}\n", LIBLLVM_LEVEL_OS) == "define void @f() #0 {\n  ret void\n}\n"
+    assert emit_ir_with_size_attr("define void @tab()\tinlinehint\t#0 {\n  ret void\n}\n", LIBLLVM_LEVEL_OS) == "define void @tab()\t#0 {\n  ret void\n}\n"
+    // Line comments starting with unquoted `;` are untouched and never supply `#0` or `inlinehint`.
+    let commented = "define void @cm() ; inlinehint #0\n{\n  ret void\n}\ndefine void @cm2() inlinehint #0 ; keep inlinehint\n{\n  ret void\n}\n"
+    assert emit_ir_with_size_attr(commented, LIBLLVM_LEVEL_OS) == "define void @cm() ; inlinehint #0\n{\n  ret void\n}\ndefine void @cm2() #0 ; keep inlinehint\n{\n  ret void\n}\n"
     assert emit_ir_with_size_attr(defs, 3i32) == defs
-    // `emit_obj_key` folds `EMIT_SIZE_RECIPE` on `-Os`/`-Oz` for both Clang and libLLVM, leaving `-O2` untouched.
-    let cl_os = CcIdentity { version: "clang 19", target: "x86_64-pc-linux-gnu", flags: ["-Os"], backend: CcBackend.Clang }
-    let cl_os_raw = compiler.derive_key("blood.unit.obj.v4", cl_os.clone(), "abc")
-    assert !blood.Hash.of_def(emit_obj_key(cl_os, "abc")).eq(blood.Hash.of_def(cl_os_raw))
-    let ll_oz = CcIdentity { version: "libLLVM r22", target: "x86_64-pc-linux-gnu", flags: ["-Oz"], backend: CcBackend.LibLlvm }
+    // `emit_obj_key` shares `emit_flags_opt_level` (`compiler.step_cc_flag`), so operand-taking
+    // flags (`-mllvm -O2`, `-I -O2`, `-Xclang -Os`) match `emit_llvm_options_at`.
+    let size_cases: Vec<Vec<str>> = [["-Os"], ["-Os", "-mllvm", "-O2"], ["-Os", "-I", "-O2"], ["-O2", "-Oz"]]
+    for size_flags in size_cases {
+        let cc_sz = CcIdentity { version: "clang 19", target: "x86_64-pc-linux-gnu", flags: size_flags.clone(), backend: .Clang }
+        let raw_sz = compiler.derive_key("blood.unit.obj.v4", cc_sz.clone(), "abc")
+        assert !blood.Hash.of_def(emit_obj_key(cc_sz, "abc")).eq(blood.Hash.of_def(raw_sz))
+    }
+    let ll_oz = CcIdentity { version: "libLLVM r22", target: "x86_64-pc-linux-gnu", flags: ["-Oz"], backend: .LibLlvm }
     let ll_oz_raw = compiler.derive_key("blood.unit.obj.v4", ll_oz.clone(), "abc")
     assert !blood.Hash.of_def(emit_obj_key(ll_oz, "abc")).eq(blood.Hash.of_def(ll_oz_raw))
-    let cl_o2 = CcIdentity { version: "clang 19", target: "x86_64-pc-linux-gnu", flags: ["-O2"], backend: CcBackend.Clang }
-    let cl_o2_raw = compiler.derive_key("blood.unit.obj.v4", cl_o2.clone(), "abc")
-    assert blood.Hash.of_def(emit_obj_key(cl_o2, "abc")).eq(blood.Hash.of_def(cl_o2_raw))
+    let speed_cases: Vec<Vec<str>> = [["-O2"], ["-Os", "-O2"], ["-Xclang", "-Os"], ["-mllvm", "-Os"]]
+    for speed_flags in speed_cases {
+        let cc_sp = CcIdentity { version: "clang 19", target: "x86_64-pc-linux-gnu", flags: speed_flags.clone(), backend: .Clang }
+        let raw_sp = compiler.derive_key("blood.unit.obj.v4", cc_sp.clone(), "abc")
+        assert blood.Hash.of_def(emit_obj_key(cc_sp, "abc")).eq(blood.Hash.of_def(raw_sp))
+    }
 
     // `emit_stage_jobs` writes the patched IR for Clang `-Os`/`-Oz` while keeping `-O2` raw,
     // and keeps `const_shard_*` under libLLVM `-Os` at level 0.
