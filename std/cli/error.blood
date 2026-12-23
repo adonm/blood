@@ -345,9 +345,10 @@ priv fn head_clap(err: cli.ParseError, s: cli.Spec) -> str {
         cli.ParseError.Duplicate { arg, .. } => {
             "the argument '${display(s.args[arg.id.to_u64()])}' cannot be used multiple times"
         },
-        cli.ParseError.MissingRequired { args, .. } => {
+        cli.ParseError.MissingRequired { cmd, args } => {
+            let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
             let out: str = "the following required arguments were not provided:"
-            for a in args { out.push("\n  ${display(s.args[a.id.to_u64()])}") }
+            for a in args { out.push("\n  ${required_arg_display(s, path, a)}") }
             out
         },
         cli.ParseError.MissingSubcommand { cmd } => {
@@ -397,14 +398,15 @@ priv fn head_compact(err: cli.ParseError, s: cli.Spec, prefix: str) -> str {
             "${open}error parsing flag $flag: $why"
         },
         cli.ParseError.Duplicate { flag, .. } => "${open}flag '$flag' given more than once",
-        cli.ParseError.MissingRequired { args, .. } => {
+        cli.ParseError.MissingRequired { cmd, args } => {
+            let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
             let out: str = "${open}missing required arguments"
             if args.len() > 0 {
                 out.push(": ")
                 let k: u64 = 0
                 for a in args {
                     if k > 0 { out.push(", ") }
-                    out.push(display(s.args[a.id.to_u64()]))
+                    out.push(required_arg_display(s, path, a))
                     k += 1
                 }
             }
@@ -451,14 +453,20 @@ priv fn json_n(mut out: str, key: str, value: u64) {
 }
 
 /// Appends `,"key":[<json strings>]` for each display form in `args`.
-priv fn json_args(mut out: str, s: cli.Spec, args: Vec<cli.ArgId>) {
+priv fn required_arg_display(s: cli.Spec, path: Vec<u64>, arg: cli.ArgId) -> str {
+    let ai: u64 = arg.id.to_u64()
+    effective_positive_display(s, path, ai) ?? display(s.args[ai])
+}
+
+priv fn json_args(mut out: str, s: cli.Spec, cmd: cli.CmdId, args: Vec<cli.ArgId>) {
+    let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
     out.push(",")
     out.push(std.json.encode("args"))
     out.push(":[")
     let k: u64 = 0
     for a in args {
         if k > 0 { out.push(",") }
-        out.push(std.json.encode(display(s.args[a.id.to_u64()])))
+        out.push(std.json.encode(required_arg_display(s, path, a)))
         k += 1
     }
     out.push("]")
@@ -522,7 +530,7 @@ priv fn head_json(err: cli.ParseError, s: cli.Spec) -> str {
         cli.ParseError.MissingRequired { cmd, args } => {
             json_kind(mut out, "missing_required")
             json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
-            json_args(mut out, s, args)
+            json_args(mut out, s, cmd, args)
         },
         cli.ParseError.MissingSubcommand { cmd } => {
             json_kind(mut out, "missing_subcommand")

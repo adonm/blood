@@ -829,6 +829,11 @@ test "entered default-action help, required default usage spelling, deep about/e
     assert su_h.contains("  -m <VALUE>  Required short mode.\n")
     assert !su_h.contains("-m, --mode")
     assert accepts_argv(su, ["run", "-m", "val"])
+    let su_missing: str = try {
+        let _ = cli.matches(su.clone(), ["run"])?
+        ""
+    } catch { cli.Usage { message, .. } => message }
+    assert su_missing.contains("  -m <VALUE>\n") && !su_missing.contains("--mode <VALUE>")
 
     // Reset-only `opts.negate` cannot satisfy a required option, so Usage never advertises it as
     // required; and Usage evaluates pre-operand required spellings at `base` even when `--help`

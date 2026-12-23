@@ -749,12 +749,12 @@ priv fn resolve_option_token(s: cli.Spec, path: Vec<u64>, tok: str) -> Option<u6
             }
         },
         .Short => {
-            let first_end: u64 = short_end(raw, 1u64)
-            if first_end <= 1u64 { return .None }
+            let first_end: u64 = short_end(raw, 1)
+            if first_end <= 1 { return .None }
             if first_end < raw.len() {
                 return lookup_exact_negate(s, path, raw, tok)
             }
-            match resolve_short_unit(s, path, raw.len(), tok[1u64..first_end], first_end).read {
+            match resolve_short_unit(s, path, raw.len(), tok[1..first_end], first_end).read {
                 .Opt { arg, .. } | .Negate { arg } => .Some(arg),
                 .Broken | .Help | .Version | .Unknown => .None,
             }

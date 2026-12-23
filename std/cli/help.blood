@@ -150,7 +150,7 @@ priv fn row_text(a: cli.Arg, level: cli.HelpLevel) -> str {
 /// Whether `tok` is a single-scalar single-dash short option (e.g. `-N`, not `--no-enc` or `-off`).
 priv fn is_short_unit_token(tok: str) -> bool {
     let raw: [u8] = tok
-    raw.len() >= 2 && raw[0] == '-' && raw[1] != '-' && short_end(raw, 1u64) == raw.len()
+    raw.len() >= 2 && raw[0] == '-' && raw[1] != '-' && short_end(raw, 1) == raw.len()
 }
 
 /// Formats one flag name (or alias) keeping only the positive/negative spellings resolved to `ai`
