@@ -992,7 +992,7 @@ priv fn selection_publish_arm64_provider(
     let output = if stream is .Some(held) { held.path.clone() } else { path.clone() }
     let staged = DevPlan.Projected { objects: projection.objects, directory: dir }
     let request = projection.request
-    dev_attach(mut request.source, move package)
+    dev_attach(mut request, move package)
     let cold = try { dev_cold(move staged, output, move request, c.fence)? } catch {
         blood.dev.BackendFault.InvalidIr(text) => fail blood.dev.Fallback { reason: "invalid IR: $text" }
         blood.dev.BackendFault.Io(text) => fail blood.dev.Fallback { reason: "I/O: $text" }

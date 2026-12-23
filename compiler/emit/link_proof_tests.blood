@@ -2509,3 +2509,55 @@ test "prove_native_inputs folds mold on Linux Dev and Test, keeps Release invari
         assert r_none.input_digest == r_v1.input_digest && r_v1.input_digest == r_empty.input_digest
     }
 }
+
+test "prove_native_inputs fingerprints adjacent Apple dylib and tbd pairs and fails closed on uncertain sibling" {
+    provide { std.os.Libc } {
+        let env_names: Vec<str> = ["LIBRARY_PATH", "SDKROOT", "DEVELOPER_DIR"]
+        let saved_env = dx_save_env(env_names)
+        defer { dx_restore_env(env_names, saved_env) }
+        for nm in env_names { native_test_unsetenv(nm) }
+
+        let target = "arm64-apple-darwin"
+        let cc = CcIdentity { version: "clang-21", target: target.clone(), flags: [] }
+        let mem = blood.drive_core.mem_files()
+        let spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { lib_dirs: ["/pair"], libs: ["foo"] } }
+
+        blood.drive_core.disk_replace(mut mem, "/pair/libfoo.dylib", lpt_macho64_obj(.None, b"d1"))?
+        let .Some(d_only) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+
+        blood.drive_core.disk_replace(mut mem, "/pair/libfoo.tbd", std.bytes.of_str("--- !tapi-tbd\nt1\n"))?
+        let .Some(both1) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+        assert !both1.input_digest.eq(d_only.input_digest)
+
+        blood.drive_core.disk_replace(mut mem, "/pair/libfoo.tbd", std.bytes.of_str("--- !tapi-tbd\nt2\n"))?
+        let .Some(both_t2) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+        assert !both_t2.input_digest.eq(both1.input_digest)
+
+        blood.drive_core.disk_replace(mut mem, "/pair/libfoo.dylib", lpt_macho64_obj(.None, b"d2"))?
+        let .Some(both_d2) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+        assert !both_d2.input_digest.eq(both_t2.input_digest)
+
+        // Shadowed static archive in the same directory stays ignored when .dylib/.tbd exist.
+        blood.drive_core.disk_replace(mut mem, "/pair/libfoo.a", lpt_valid_ar_for(target, "a1"))?
+        let .Some(same) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+        assert same.input_digest.eq(both_d2.input_digest)
+
+        // Malformed adjacent .tbd fails closed; removing it yields a distinct .dylib-only digest.
+        blood.drive_core.disk_replace(mut mem, "/pair/libfoo.tbd", std.bytes.of_str("malformed"))?
+        assert prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) is .None
+        blood.drive_core.disk_remove(mut mem, "/pair/libfoo.tbd")
+        let .Some(back_d) = prove_native_inputs(spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+        assert !back_d.input_digest.eq(both_d2.input_digest)
+
+        // Framework binary paired with adjacent .tbd follows the same rule.
+        let fw_spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { frameworks: ["Demo"], ld_flags: ["-F/fw"] } }
+        blood.drive_core.disk_replace(mut mem, "/fw/Demo.framework/Demo", lpt_macho64_obj(.None, b"fd1"))?
+        blood.drive_core.disk_replace(mut mem, "/fw/Demo.framework/Demo.tbd", std.bytes.of_str("--- !tapi-tbd\nft1\n"))?
+        let .Some(fw1) = prove_native_inputs(fw_spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+        blood.drive_core.disk_replace(mut mem, "/fw/Demo.framework/Demo.tbd", std.bytes.of_str("--- !tapi-tbd\nft2\n"))?
+        let .Some(fw2) = prove_native_inputs(fw_spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) else { assert false; return }
+        assert !fw2.input_digest.eq(fw1.input_digest)
+        blood.drive_core.disk_replace(mut mem, "/fw/Demo.framework/Demo.tbd", std.bytes.of_str("malformed"))?
+        assert prove_native_inputs(fw_spec, .Test, .Executable, target, "/objs", "clang", cc, mut mem) is .None
+    }
+}

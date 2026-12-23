@@ -102,6 +102,25 @@ priv fn lp_hash_search_chain_inspect(
             ) {
                 .Hit { digest } => {
                     native_field(mut m, "hit:$tag:$name:$cand:${digest.hex()}")
+                    // Apple ld64 can prefer an adjacent `.tbd` stub over `.dylib` (and
+                    // `Fw.tbd` over `Fw`) in the same search directory even outside an SDK.
+                    // When the non-`.tbd` candidate hits, also probe and fingerprint its
+                    // adjacent `.tbd` sibling so editing, adding, or removing either
+                    // invalidates, failing closed if the sibling is unreadable or malformed.
+                    if ctx.fmt is compiler.ObjFormat.MachO && !rel.ends_with(".tbd") && ci + 1u64 < ctx.cands.len() {
+                        let sib_rel = ctx.cands[ci + 1u64]
+                        if sib_rel.ends_with(".tbd") {
+                            let sib_cand = "$d/$sib_rel"
+                            match lp_probe_lib_file_inspect(
+                                mut disk, sib_cand, ctx.fmt,
+                                mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen, mut ist.lib_cache,
+                            ) {
+                                .Hit { digest: sib_digest } => native_field(mut m, "hit:$tag:$name:$sib_cand:${sib_digest.hex()}")
+                                .Absent => ()
+                                .Uncertain => return false
+                            }
+                        }
+                    }
                     return true
                 }
                 .Absent => {
