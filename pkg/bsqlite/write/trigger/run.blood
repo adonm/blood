@@ -137,7 +137,7 @@ priv fn try_direct_trigger_insert(mut p: Pager, cat: Catalog, owner: Table, even
     let headroom = MAX_RETAINED - stack_bytes
     if trigger_spool_cap_upper(step.width, 0) > headroom { return .None }
     let t = cat.schema.tables[ti.raw]
-    if t.generated_order.len() != 0 || table_has_dynamic_default(t, cat.tables[ti.raw]) { return .None }
+    if t.generated_order.len() != 0 || table_has_expr_default(t, cat.tables[ti.raw]) { return .None }
     let .Some(target) = (try table_object(cat, ti)).ok() else { return .None }
     if trigger_target_has_trigger(cat, target) { return .None }
     let q = step.arena
@@ -358,7 +358,7 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
     TriggerCursor { rows, floor, retained }
 }
 
-priv fn table_has_dynamic_default(t: Table, rules: Rules) -> bool {
+priv fn table_has_expr_default(t: Table, rules: Rules) -> bool {
     if rules.defaults.len() != 0 { return true }
     for c in t.cols {
         if dflt_short_unsupported(c.dflt) { return true }
@@ -370,7 +370,7 @@ priv fn trigger_insert(cat: Catalog, dest: ChangeTarget, t: Table, sql: SqlState
                   caller: ObjectRef) -> EventFrame fails { Error } {
     let row = WriteRow { id: 0, vals: trigger_table_defaults(t, state_now_ns(sql))? }
     let automatic = !t.without_rowid
-    let has_expr_defaults = dest is .Table(ti) && table_has_dynamic_default(t, cat.tables[ti.raw])
+    let has_expr_defaults = dest is .Table(ti) && table_has_expr_default(t, cat.tables[ti.raw])
     let omitted: Vec<bool> = if has_expr_defaults { Vec.filled(t.cols.len(), true) } else { [] }
     let vals: Vec<OwnedVal> = Vec.with_capacity(step.width)
     decode_owned(bytes, step.width + 1, mut vals)?

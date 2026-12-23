@@ -499,7 +499,7 @@ priv fn action_event(mut p: Pager, cat: Catalog, event: EventFrame, job: ActionJ
     let defaults = ss_defaults_at(t, p.sql.now_ns)?
     let dtmp = std.bytes.Bytes.new()
     let bytes = 0u64
-    let default_bytes = 0u64
+    let default_bytes: u64 = 0
     if action == .SetDefault && rules.defaults.len() != 0 {
         for i in 0..next.vals.len() {
             if t.cols[i].generated { continue }

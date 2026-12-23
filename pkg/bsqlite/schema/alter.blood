@@ -195,26 +195,25 @@ priv fn add_definition(t: Table, sites: DefinitionSites, text: str, mut rule: Al
     let keys: Vec<KeyDef> = []
     let checks: Vec<str> = []
     let discard = DefinitionSites {}
-    ddl_column(text, 0, text.len, n, .Strict, mut cols, mut keys, mut checks, mut discard)?
+    ddl_column(text, 0, text.len(), n, .Strict, mut cols, mut keys, mut checks, mut discard)?
     if keys.len() != 0 { fail Error.Sql { at: keys[0].at } }
     if shadows_rowid(t, cols[0].name) || t.col_index(cols[0].name) is .Some { fail Error.Sql { at: end } }
     let desc = false
-    let .Some(added) = parse_column_def(text, 0, text.len, mut desc) else { fail Error.Sql { at: end } }
-    let added_decl = added.decl.clone()
-    let added_dflt_null = added.dflt is .Null | .None
-    rule.reference_default = discard.references.len() != 0 && !added_dflt_null
+    let .Some(added) = parse_column_def(text, 0, text.len(), mut desc) else { fail Error.Sql { at: end } }
+    rule.reference_default = discard.references.len() != 0 && !(added.dflt is .Null | .None)
     rule.non_constant_default = dflt_is_dynamic(added.dflt)
     rule.stored_added = added.generated && !added.generated_virtual
-    if added.dflt is .Expr(_) {
-        let added_table = Table { name: t.name.clone(), root: 0, sql: "", cols: [move added], rowid_alias: .None, without_rowid: false }
-        let retained = 0u64
-        let _ = ss_default_exprs(added_table, .Strict, mut retained)?
+    if added.dflt is .Expr(expr) {
+        let q = bind_default_expr(expr)?
+        q.dup_coll_exprs = []
+        let retained: u64 = 0
+        ss_charge_default_expr(q, mut retained)?
     }
-    if cols[0].not_null && added_dflt_null {
+    if cols[0].not_null && (added.dflt is .Null | .None) {
         rule.label = .Some("sqlite_fail('Cannot add a NOT NULL column with default value NULL', 1)")
         rewrite = .Validate(rule.table)
     }
-    if table_option(t.sql, "STRICT") && (try ddl_strict_type(added_decl, end)) is .Err {
+    if table_option(t.sql, "STRICT") && (try ddl_strict_type(added.decl, end)) is .Err {
         rule.rejected = true
         return next
     }

@@ -677,10 +677,6 @@ priv fn write_table_with_key_mode(sql: str, key: std.crypto.SipKey, mode: Defaul
     table_definition_with_key_mode(sql, mut sites, key, mode)?
 }
 
-priv fn table_definition_with_key(sql: str, mut sites: DefinitionSites, hash_key: std.crypto.SipKey) -> WriteDef fails { Error } {
-    table_definition_with_key_mode(sql, mut sites, hash_key, .Strict)?
-}
-
 priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, hash_key: std.crypto.SipKey, mode: DefaultExprMode) -> WriteDef fails { Error } {
     let b: [u8] = sql
     if sql.len() == 0 { fail Error.Sql { at: 0 } }

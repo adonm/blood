@@ -744,7 +744,7 @@ test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowe
     ] {
         let d = write_table(good)?
         assert d.table.cols[0].dflt is .Expr(_)
-        let retained = 0u64
+        let retained: u64 = 0
         let defs = ss_default_exprs(d.table, .Strict, mut retained)?
         assert defs.len() == 1 && defs[0].state is .Ready(_)
     }
@@ -784,10 +784,28 @@ test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowe
         "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' GLOB a))",
         "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' MATCH a))",
         "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' REGEXP 'b' ESCAPE a))",
+        "CREATE TABLE t(a INT, b INT DEFAULT (count(*) FILTER (WHERE 1)))",
+        "CREATE TABLE t(a INT, b INT DEFAULT (my_udf(1) FILTER (WHERE 1)))",
     ] {
         assert (try write_table(malformed)) is .Err(_)
         assert (try write_table_with_key_mode(malformed, default_hash_key(), .DeferUnsupported)) is .Err(.Sql { .. })
     }
+    // Direct ss_default_exprs(.DeferUnsupported) also rejects malformed REGEXP/GLOB.
+    for direct_bad in [
+        "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' REGEXP ))",
+        "CREATE TABLE t(a INT, b TEXT DEFAULT ('a' GLOB a))",
+    ] {
+        let cols = parse_create_table(direct_bad)
+        let bad_t = Table { name: "t", root: 2, sql: direct_bad.clone(), cols, rowid_alias: .None, without_rowid: false }
+        let retained_bad: u64 = 0
+        assert (try ss_default_exprs(bad_t, .DeferUnsupported, mut retained_bad)) is .Err(.Sql { .. })
+    }
+    // Repeated COLLATE clauses clear dup_coll_exprs before boxing Query.
+    let dup_coll = write_table("CREATE TABLE t(a TEXT DEFAULT ('x' COLLATE BINARY COLLATE NOCASE COLLATE BINARY))")?
+    let retained_coll: u64 = 0
+    let defs_coll = ss_default_exprs(dup_coll.table, .Strict, mut retained_coll)?
+    assert defs_coll.len() == 1
+    assert defs_coll[0].state is .Ready(qb) && qb.view().dup_coll_exprs.len() == 0
     // Unevaluable SQLite-accepted defaults (0/1/2-arg unknown UDFs/builtins, bare
     // aggregates, arity differences, REGEXP, MATCH) are rejected under .Strict
     // (CREATE TABLE) but deferred per-column under .DeferUnsupported (open_rw),
@@ -809,12 +827,12 @@ test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowe
     ] {
         assert (try write_table(udf)) is .Err(_)
         let d = write_table_with_key_mode(udf, default_hash_key(), .DeferUnsupported)?
-        let retained_strict = 0u64
+        let retained_strict: u64 = 0
         assert (try ss_default_exprs(d.table, .Strict, mut retained_strict)) is .Err(_)
-        let retained_defer = 0u64
+        let retained_defer: u64 = 0
         let deferred = ss_default_exprs(d.table, .DeferUnsupported, mut retained_defer)?
         assert deferred.len() == 1 && deferred[0].col == 1 && deferred[0].state is .Unsupported
-        assert retained_defer > 0u64
+        assert retained_defer > 0
     }
     let _ = bind_view("CREATE VIEW v_re AS SELECT ('a' REGEXP 'b' ESCAPE '!')")?
 }

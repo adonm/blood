@@ -356,7 +356,7 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
             mu_advance_seq(mut facts, cat, seq_rev, p.mutation)
         }
         let defer_replace_budget = events && plan.policy == .Some(.Replace)
-        if !defer_replace_budget && (src is .Prepared || rules.defaults.len() != 0) {
+        if !defer_replace_budget && (src is .Prepared(_) || rules.defaults.len() != 0) {
             write_budget(cat, rules, row, .All)?
         }
         // With no secondary trees, a key beyond the current maximum

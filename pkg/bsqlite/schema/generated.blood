@@ -18,9 +18,7 @@ priv fn schema_has_dot(text: str) -> Option<u64> {
     .None
 }
 
-priv fn parse_schema_expr_with(text: str, syntax: SyntaxUse) -> Query fails { Error } {
-    if text.len() == 0 { fail Error.Sql { at: 0 } }
-    let toks: Vec<Token> = tokenize(text)?
+priv fn parse_schema_expr_tokens(text: str, move toks: Vec<Token>, syntax: SyntaxUse) -> Query fails { Error } {
     let p: Parser = Parser { b: text, toks: move toks, params: [], pos: 0, slots: .None, syntax }
     let q: Query = empty_query()
     let e: ExprId = parse_expr(mut p, mut q, 0)?
@@ -32,7 +30,8 @@ priv fn parse_schema_expr_with(text: str, syntax: SyntaxUse) -> Query fails { Er
 }
 
 priv fn parse_schema_expr(text: str) -> Query fails { Error } {
-    parse_schema_expr_with(text, .SchemaExpr)?
+    if text.len() == 0 { fail Error.Sql { at: 0 } }
+    parse_schema_expr_tokens(text, tokenize(text)?, .SchemaExpr)?
 }
 
 priv fn schema_text_arg_ok(q: Query, arg: ExprId, timestring: bool) -> bool {
@@ -125,8 +124,8 @@ priv fn bind_generated_text(t: TableRef, text: str) -> Query fails { Error } {
     q0
 }
 
-priv fn bind_default_expr_with(text: str, syntax: SyntaxUse) -> Query fails { Error } {
-    let q = try { parse_schema_expr_with(text, syntax)? } catch {
+priv fn bind_default_expr_tokens(text: str, move toks: Vec<Token>, syntax: SyntaxUse) -> Query fails { Error } {
+    let q = try { parse_schema_expr_tokens(text, move toks, syntax)? } catch {
         e => {
             if e is .Usage | .NotFound { fail Error.Sql { at: 0 } }
             fail e
@@ -159,23 +158,25 @@ priv fn bind_default_expr_with(text: str, syntax: SyntaxUse) -> Query fails { Er
 /// window functions, or FTS operators. Unlike generated columns, SQLite permits
 /// non-deterministic and date/time functions in `DEFAULT (expr)`.
 priv fn bind_default_expr(text: str) -> Query fails { Error } {
-    bind_default_expr_with(text, .SchemaExpr)?
+    if text.len() == 0 { fail Error.Sql { at: 0 } }
+    bind_default_expr_tokens(text, tokenize(text)?, .SchemaExpr)?
 }
 
 /// Structurally validates a stored `DEFAULT (expr)` using `.StoredRead`: accepts
 /// arbitrary function names/arities and bare aggregates (as SQLite does at
 /// `CREATE TABLE`), while still rejecting syntax errors, column/rowid references,
-/// subqueries, bound parameters, and window `OVER` clauses.
+/// subqueries, bound parameters, and window `OVER` / aggregate `FILTER` clauses.
 priv fn validate_stored_default_expr(text: str) fails { Error } {
+    if text.len() == 0 { fail Error.Sql { at: 0 } }
     let toks: Vec<Token> = tokenize(text)?
     let prev_rparen = false
     for tok in toks {
-        if prev_rparen && tok.kind == TK_IDENT && tok_is(text, tok, "OVER") {
+        if prev_rparen && tok.kind == TK_IDENT && (tok_is(text, tok, "OVER") || tok_is(text, tok, "FILTER")) {
             fail Error.Sql { at: tok.off }
         }
         prev_rparen = tok_punct(text, tok, ')')
     }
-    let _ = bind_default_expr_with(text, .StoredRead)?
+    let _ = bind_default_expr_tokens(text, move toks, .StoredRead)?
 }
 
 priv fn generated_dep(q: Query, ci: u32) -> bool {
