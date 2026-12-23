@@ -185,7 +185,7 @@ priv fn ll_in_scroll_or_list(d: ui.engine.Decl, node: u64) -> bool {
 @budget(max_heap_allocs: 0)
 priv fn ll_has_surface(st: ui.Style, k: ui.engine.Kind) -> bool {
     if !(k is ui.engine.Kind.Row { align: _ } | ui.engine.Kind.Col { align: _ } | ui.engine.Kind.Stack | ui.engine.Kind.Button) { return false }
-    if st.gradient is Option.Some || st.border_w > 0.0 || st.glass != ui.Glass.Flat || st.glass_rim is Option.Some { return true }
+    if st.gradient is .Some(_) || st.border_w > 0.0 || ui.engine.is_glass_style(st) { return true }
     match st.bg {
         Option.Some(c) => c.a > 0.02
         Option.None => k is ui.engine.Kind.Button
@@ -717,8 +717,7 @@ priv fn ll_check_focus_node_fade(d: ui.engine.Decl, s: ui.engine.Shown, id: ui.I
 
 @budget(max_heap_allocs: 0)
 priv fn ll_has_complex_bg(st: ui.Style, alpha: f32) -> bool {
-    st.vibrancy || st.gradient is .Some(_) || !(st.glass is ui.Glass.Flat)
-        || st.glass_rim is .Some(_) || (st.overlay && st.frost * alpha > 0.0)
+    st.vibrancy || st.gradient is .Some(_) || ui.engine.is_glass_style(st) || (st.overlay && st.frost * alpha > 0.0)
 }
 
 /// One resolved triangle with shifted vertices, clipped AABB, band, and vertex ink alphas.
