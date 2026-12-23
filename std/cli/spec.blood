@@ -619,9 +619,15 @@ priv fn has_children(s: cli.Spec, cmd: u64) -> bool {
 /// after operands it cannot follow.
 pub fn usage(s: cli.Spec, cmd: cli.CmdId) -> str {
     let base: u64 = visible_cmd(s, cmd.id.to_u64())
-    let has_subs: bool = has_children(s, base)
-    let own_chain: Vec<u64> = cmd_default_chain(s, base)
-    let has_def: bool = own_chain.len() > 1
+    let has_subs: bool = false
+    let has_def: bool = false
+    for i in 1..s.cmds.len() {
+        if s.cmds[i].parent == base {
+            if s.cmds[i].is_default { has_def = true } else { has_subs = true }
+            if has_subs && has_def { break }
+        }
+    }
+    let own_chain: Vec<u64> = if has_def { cmd_default_chain(s, base) } else { [base] }
     let path_str: str = cmd_path(s, base)
     let out: str = "Usage: ${path_str}"
     let options: bool = false

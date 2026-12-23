@@ -497,6 +497,26 @@ test "ancestor option outranks child default_sub option in both help and parser"
     assert !child_h.contains("Default bool mode.")
     assert count_substr(child_h, "--mode") == 1u64
 
+    // Partial overlap: root `--mode <VALUE>` + default_sub `-m, --mode` keeps only `-m` on
+    // the default row and never re-advertises `--mode` as both boolean and `<VALUE>`.
+    let part: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "part", "Partial.")
+    let part_def: cli.CmdId = cli.default_sub(mut s, part, "Partial default.")
+    let _ = cli.arg(mut s, part_def, "mode", .Flag, cli.Attrs {
+        role: .Flag { short: "m", long: "mode" },
+        help: "Short default mode.",
+    })
+    let mp_long: cli.Matches = cli.matches(s.clone(), ["part", "--mode", "strict"])?
+    assert cli.texts(mp_long, cli.ROOT_CMD, "mode") == ["strict"]
+    assert cli.texts(mp_long, part_def, "mode").is_empty()
+    let mp_short: cli.Matches = cli.matches(s.clone(), ["part", "-m"])?
+    assert cli.texts(mp_short, part_def, "mode").len() == 1
+    assert cli.texts(mp_short, cli.ROOT_CMD, "mode").is_empty()
+    let part_h: str = cli.help(s, part, .All)
+    assert part_h.contains("  -m  ") && part_h.contains("Short default mode.")
+    assert !part_h.contains("-m, --mode")
+    assert part_h.contains("--mode <VALUE>") && part_h.contains("Root mode value.")
+    assert count_substr(part_h, "--mode") == 1u64
+
     // A flag declared directly on a subcommand still beats the ancestor.
     let direct: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "direct", "Direct.")
     let _ = cli.arg(mut s, direct, "mode", .Flag, cli.Attrs {
@@ -578,7 +598,7 @@ test "chained default actions show all default options on root and inherit into 
     assert cli.texts(m_deep, cli.ROOT_CMD, "color").is_empty()
 }
 
-test "default action shadowing -h, --help, and -V suppresses builtins on root and its child, not on sibling" {
+test "default action shadowing -h, --help, -V, and --version suppresses builtins on root and its child, not on sibling" {
     let s: cli.Spec = cli.with_version(cli.root("app", "Root."), "app 1.0")
     let def: cli.CmdId = cli.default_sub(mut s, cli.ROOT_CMD, "Default.")
     let _ = cli.arg(mut s, def, "human", .Flag, cli.Attrs {
@@ -609,4 +629,15 @@ test "default action shadowing -h, --help, and -V suppresses builtins on root an
     let under_h: str = cli.help(s, under, .Long)
     assert !under_h.contains("Print help") && !under_h.contains("Print version")
     assert under_h.contains("-h, --human") && under_h.contains("--guide, --help") && under_h.contains("-V, --verbose")
+
+    let _ = cli.arg(mut s, def, "ver", .Flag, cli.Attrs {
+        role: .Flag { long: "ver", aliases: ["--version"] },
+        help: "Build info.",
+    })
+    let root_h2: str = cli.help(s, cli.ROOT_CMD, .Long)
+    assert !root_h2.contains("Print version") && root_h2.contains("--ver, --version")
+    let sib_h2: str = cli.help(s, sib, .Long)
+    assert sib_h2.contains("-h, --help  Print help\n") && !sib_h2.contains("--ver")
+    let under_h2: str = cli.help(s, under, .Long)
+    assert under_h2.contains("--ver, --version") && !under_h2.contains("Print version")
 }

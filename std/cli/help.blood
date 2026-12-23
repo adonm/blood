@@ -159,6 +159,85 @@ priv fn row_left(a: cli.Arg) -> str {
     }
 }
 
+/// Formats one flag name (or alias) keeping only the positive/negative spellings not in `claimed`.
+priv fn push_unclaimed_flag_name(mut out: Vec<str>, name: str, negatable: bool, claimed: Set<str>) {
+    if name.len() == 0 { return }
+    if negatable && !name.starts_with("no-") {
+        let pos_free: bool = !claimed.contains("--$name")
+        let neg_free: bool = !claimed.contains("--no-$name")
+        if pos_free && neg_free {
+            out.push("--[no-]$name")
+        } else if pos_free {
+            out.push("--$name")
+        } else if neg_free {
+            out.push("--no-$name")
+        }
+    } else if !claimed.contains("--$name") {
+        out.push("--$name")
+    }
+}
+
+/// Like [[row_left]], omitting any spelling already present in `claimed` so a partially shadowed
+/// option never re-advertises a spelling owned by a higher-priority scope.
+priv fn row_left_filtered(a: cli.Arg, claimed: Set<str>) -> str {
+    match a.form {
+        ArgForm.Positional => display(a),
+        ArgForm.Flag { short, long, negatable, aliases } => {
+            let short_kept: str = match short {
+                Some(v) => if v.len() > 0 && !claimed.contains("-$v") { v.clone() } else { "" },
+                None => "",
+            }
+            let longs: Vec<str> = []
+            push_unclaimed_flag_name(mut longs, long, negatable, claimed)
+            for al in aliases {
+                if cli.internal.is_exact_alias(al) {
+                    if !claimed.contains(al) { longs.push(al.clone()) }
+                } else {
+                    push_unclaimed_flag_name(mut longs, al, negatable, claimed)
+                }
+            }
+            if short_kept.len() == 0 && longs.is_empty() {
+                for neg in a.opts.negate {
+                    if neg.len() > 0 && !claimed.contains(neg) { longs.push(neg.clone()) }
+                }
+            }
+            if short_kept.len() > 0 && !longs.is_empty() {
+                "-$short_kept, ${std.text.join(longs, ", ")}"
+            } else if short_kept.len() > 0 {
+                "-$short_kept"
+            } else {
+                "    ${std.text.join(longs, ", ")}"
+            }
+        },
+        ArgForm.Option { short, long, aliases, arity, .. } => {
+            let short_kept: str = match short {
+                Some(v) => if v.len() > 0 && !claimed.contains("-$v") { v.clone() } else { "" },
+                None => "",
+            }
+            let longs: Vec<str> = []
+            if long.len() > 0 && !claimed.contains("--$long") { longs.push("--$long") }
+            for al in aliases {
+                let tok: str = if cli.internal.is_exact_alias(al) { al.clone() } else { "--$al" }
+                if !claimed.contains(tok) { longs.push(move tok) }
+            }
+            let mv: str = option_metavars(a, arity)
+            if short_kept.len() > 0 && !longs.is_empty() {
+                "-$short_kept, ${std.text.join(longs, ", ")} $mv"
+            } else if short_kept.len() > 0 {
+                "-$short_kept $mv"
+            } else if !longs.is_empty() {
+                "    ${std.text.join(longs, ", ")} $mv"
+            } else {
+                let negs: Vec<str> = []
+                for neg in a.opts.negate {
+                    if neg.len() > 0 && !claimed.contains(neg) { negs.push(neg.clone()) }
+                }
+                "    ${std.text.join(negs, ", ")}"
+            }
+        },
+    }
+}
+
 /// Whether `a` is an option or flag rather than a positional.
 priv fn is_named(a: cli.Arg) -> bool {
     !(a.form is ArgForm.Positional)
@@ -337,6 +416,14 @@ priv fn all_spellings_claimed(a: cli.Arg, claimed: Set<str>, mut scratch: Vec<st
     true
 }
 
+/// Whether at least one token in `spellings` is already present in `claimed`.
+priv fn any_spelling_claimed(spellings: Vec<str>, claimed: Set<str>) -> bool {
+    for tok in spellings {
+        if claimed.contains(tok) { return true }
+    }
+    false
+}
+
 /// Whether an option `name` answering to `kind` (including an exact-token alias) is declared on
 /// any command scope active at `base` ([[cmd_option_scopes]]): shared by builtin help rows,
 /// error hints, and completions, matching the scopes the parser searches.
@@ -385,6 +472,7 @@ priv fn arg_sections(
     base: u64,
     own_chain: Vec<u64>,
     shadowed: Set<u64>,
+    left_overrides: Map<u64, str>,
     level: cli.HelpLevel,
 ) {
     let sec_idx: Map<str, u64> = Map.new()
@@ -409,10 +497,18 @@ priv fn arg_sections(
                 },
             }
             if row_visible(a, level) {
-                buckets[bi].push(Row { left: row_left(a), text: row_text(a, level) })
+                let left: str = match left_overrides.get_cloned(ai) {
+                    .Some(v) => v,
+                    .None => row_left(a),
+                }
+                buckets[bi].push(Row { left, text: row_text(a, level) })
             }
         } else if row_visible(a, level) {
-            let row = Row { left: row_left(a), text: row_text(a, level) }
+            let left: str = match left_overrides.get_cloned(ai) {
+                .Some(v) => v,
+                .None => row_left(a),
+            }
+            let row = Row { left, text: row_text(a, level) }
             if is_named(a) {
                 opts.push(move row)
             } else {
@@ -469,7 +565,12 @@ priv fn global_rows(
             if is_named(a) {
                 if !all_spellings_claimed(a, claimed, mut scratch) {
                     if row_visible(a, level) {
-                        bucket_rows[k].push(Row { left: row_left(a), text: row_text(a, level) })
+                        let left: str = if any_spelling_claimed(scratch, claimed) {
+                            row_left_filtered(a, claimed)
+                        } else {
+                            row_left(a)
+                        }
+                        bucket_rows[k].push(Row { left, text: row_text(a, level) })
                     } else {
                         has_more_global = true
                     }
@@ -487,7 +588,13 @@ priv fn global_rows(
 
 /// Argument indices on strict `default_child` scopes (`own_chain[1..]`) whose spellings are all
 /// claimed by a higher-priority scope (`base`, a strict ancestor, or an outer `default_child`).
-priv fn shadowed_default_args(s: cli.Spec, own_chain: Vec<u64>, mut claimed: Set<str>) -> Set<u64> {
+/// Partially overlapped rows record their unclaimed-only left column in `left_overrides`.
+priv fn shadowed_default_args(
+    s: cli.Spec,
+    own_chain: Vec<u64>,
+    mut claimed: Set<str>,
+    mut left_overrides: Map<u64, str>,
+) -> Set<u64> {
     let shadowed: Set<u64> = Set.new()
     if own_chain.len() <= 1 { return shadowed }
     let scratch: Vec<str> = []
@@ -500,6 +607,8 @@ priv fn shadowed_default_args(s: cli.Spec, own_chain: Vec<u64>, mut claimed: Set
             if a.cmd == scope && is_named(a) {
                 if all_spellings_claimed(a, claimed, mut scratch) {
                     let _ = shadowed.insert(ai)
+                } else if any_spelling_claimed(scratch, claimed) {
+                    left_overrides.insert(ai, row_left_filtered(a, claimed))
                 }
                 for tok in scratch { seen_scope.push(tok.clone()) }
             }
@@ -538,8 +647,9 @@ pub fn help(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel) -> str {
     let claimed: Set<str> = cmd_claimed_spellings(s, base)
     let more_global: bool = false
     let globals: Vec<Row> = global_rows(s, base, mut claimed, level, mut more_global)
-    let shadowed: Set<u64> = shadowed_default_args(s, own_chain, mut claimed)
-    arg_sections(mut out, s, base, own_chain, shadowed, level)
+    let left_overrides: Map<u64, str> = Map.new()
+    let shadowed: Set<u64> = shadowed_default_args(s, own_chain, mut claimed, mut left_overrides)
+    arg_sections(mut out, s, base, own_chain, shadowed, left_overrides, level)
     render_section(mut out, "Global Options", globals, s.wrap)
     if s.after_help.len > 0 && base == 0 {
         // Printed verbatim: after-help is example text a program preformatted (indented shell
