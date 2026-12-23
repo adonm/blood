@@ -2457,3 +2457,141 @@ test "sparse table slots handle high u32 SST IDs across KV_INDEX_MIN without den
         et_close_res(move db3, e3)?
     }
 }
+
+priv fn et_collect_while(
+    db: KvDb, from: Option<[u8]>, to: Option<[u8]>, limit: u64,
+    mut keys: Vec<Vec<u8>>, mut vals: Vec<Vec<u8>>,
+) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    db.scan_each_while(from, to, { k, v =>
+        keys.push(owned_vec(k))
+        vals.push(owned_vec(v))
+        limit == 0 || keys.len() < limit
+    })?
+}
+
+test "scan_each_while matches scan_each counts, early stop, and lazy-blob defer_advance" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir = "/stream_scan_while"
+        let opts = Config { auto_compact: false, blob_threshold: 8 }
+        let db = KvDb.open_with(dir, opts)?
+        let err: Option<Error> = try {
+            // SST 0: mixed inline (4B) and lazy-blob (32B) values.
+            for i in 0..10 {
+                let len: u64 = if i % 2 == 0 { 4 } else { 32 }
+                db.put(et_key("p_", i).view_of(), et_val(i + 1, len).view_of())?
+            }
+            db.flush()?
+            // SST 1: overlapping overwrites, a tombstone, and extra keys across two prefixes.
+            db.put(et_key("p_", 2).view_of(), et_val(200, 40).view_of())?
+            db.put(et_key("p_", 3).view_of(), et_val(201, 4).view_of())?
+            db.delete(et_key("p_", 5).view_of())?
+            for i in 8..16 {
+                let len: u64 = if i % 3 == 0 { 48 } else { 5 }
+                db.put(et_key("p_", i).view_of(), et_val(i + 50, len).view_of())?
+            }
+            db.put(et_key("q_", 0).view_of(), et_val(90, 36).view_of())?
+            db.flush()?
+            // Memtable: overwrite one blob entry and add one fresh inline entry.
+            db.put(et_key("p_", 1).view_of(), et_val(300, 28).view_of())?
+            db.put(et_key("p_", 16).view_of(), et_val(301, 3).view_of())?
+            assert db.tables.len_linear() >= 2 && db.blobs.len_linear() > 0
+
+            // Full scan parity.
+            let ref_k: Vec<Vec<u8>> = []
+            let ref_v: Vec<Vec<u8>> = []
+            let ref_st = db.scan_each(.None, .None, { k, v =>
+                ref_k.push(owned_vec(k))
+                ref_v.push(owned_vec(v))
+            })?
+            let got_k: Vec<Vec<u8>> = []
+            let got_v: Vec<Vec<u8>> = []
+            let full_st = et_collect_while(db, .None, .None, 0, mut got_k, mut got_v)?
+            assert full_st.rows == ref_st.rows && full_st.bytes == ref_st.bytes
+            assert got_k.len() == ref_k.len() && ref_k.len() == 17
+            for i in 0..ref_k.len() {
+                assert std.bytes.eq(got_k[i].view_of(), ref_k[i].view_of())
+                assert std.bytes.eq(got_v[i].view_of(), ref_v[i].view_of())
+            }
+
+            // Early stop counts the final row where the callback returns false.
+            for limit in [1u64, 4, ref_k.len()] {
+                let sk: Vec<Vec<u8>> = []
+                let sv: Vec<Vec<u8>> = []
+                let st = et_collect_while(db, .None, .None, limit, mut sk, mut sv)?
+                assert st.rows == limit && sk.len() == limit
+                let want_bytes: u64 = 0
+                for i in 0..limit {
+                    assert std.bytes.eq(sk[i].view_of(), ref_k[i].view_of())
+                    assert std.bytes.eq(sv[i].view_of(), ref_v[i].view_of())
+                    want_bytes += ref_k[i].len() + ref_v[i].len()
+                }
+                assert st.bytes == want_bytes
+            }
+
+            // Bounded range parity and early stop.
+            let rng_ref = db.scan_each(.Some(b"p_0003"), .Some(b"p_0012"), { _, _ => () })?
+            let rk: Vec<Vec<u8>> = []
+            let rv: Vec<Vec<u8>> = []
+            let rng_full = et_collect_while(db, .Some(b"p_0003"), .Some(b"p_0012"), 0, mut rk, mut rv)?
+            assert rng_full.rows == rng_ref.rows && rng_full.bytes == rng_ref.bytes && rng_full.rows == 8
+            let rk2: Vec<Vec<u8>> = []
+            let rv2: Vec<Vec<u8>> = []
+            let rng_stop = et_collect_while(db, .Some(b"p_0003"), .Some(b"p_0012"), 3, mut rk2, mut rv2)?
+            assert rng_stop.rows == 3 && rk2.len() == 3
+            assert rng_stop.bytes == rk[0].len() + rv[0].len() + rk[1].len() + rv[1].len() + rk[2].len() + rv[2].len()
+            for i in 0..3 { assert std.bytes.eq(rk2[i].view_of(), rk[i].view_of()) && std.bytes.eq(rv2[i].view_of(), rv[i].view_of()) }
+
+            // Prefix scan parity and early stop.
+            let pfx_ref = db.scan_prefix_each(b"p_000", { _, _ => () })?
+            let pfx_k: Vec<Vec<u8>> = []
+            let pfx_full = db.scan_prefix_each_while(b"p_000", { k, _ =>
+                pfx_k.push(owned_vec(k))
+                true
+            })?
+            assert pfx_full.rows == pfx_ref.rows && pfx_full.bytes == pfx_ref.bytes && pfx_k.len() == 9
+            let pfx_seen: u64 = 0
+            let pfx_stop = db.scan_prefix_each_while(b"p_000", { _, _ =>
+                pfx_seen += 1
+                pfx_seen < 2
+            })?
+            assert pfx_stop.rows == 2 && pfx_seen == 2
+            assert pfx_stop.bytes == ref_k[0].len() + ref_v[0].len() + ref_k[1].len() + ref_v[1].len()
+
+            // Empty range and unmatched prefix invoke neither callback.
+            let called = false
+            let empty_e = db.scan_each(.Some(b"p_0005"), .Some(b"p_0005"), { _, _ => called = true })?
+            let empty_w = db.scan_each_while(.Some(b"p_0005"), .Some(b"p_0005"), { _, _ => called = true; true })?
+            let miss_w = db.scan_prefix_each_while(b"zzz", { _, _ => called = true; true })?
+            assert !called && empty_e.rows == 0 && empty_e.bytes == 0
+            assert empty_w.rows == 0 && empty_w.bytes == 0 && miss_w.rows == 0 && miss_w.bytes == 0
+
+            // Flush to an SST-only view and verify defer_advance + lazy-blob stepping.
+            db.flush()?
+            let snap = db.manifest.next_seq - 1
+            let tables = db.tables.view_linear()
+            let blobs = db.blobs.view_linear()
+            let eager = merge_iter_open_mode(db.mem, db.manifest, tables, blobs, b"", b"", .All, snap, false)?
+            let defer_it = merge_iter_open_mode(db.mem, db.manifest, tables, blobs, b"", b"", .All, snap, true)?
+            assert merge_iter_valid(eager) && !eager.has_pending_sst
+            assert merge_iter_valid(defer_it) && defer_it.has_pending_sst
+            assert std.bytes.eq(merge_iter_key_view(defer_it), ref_k[0].view_of())
+            assert std.bytes.eq(merge_iter_val_view(defer_it), ref_v[0].view_of())
+            let stepped: u64 = 1
+            while merge_iter_valid(defer_it) {
+                merge_iter_step(mut defer_it, db.mem, tables, blobs)?
+                if merge_iter_valid(defer_it) {
+                    assert defer_it.has_pending_sst
+                    assert std.bytes.eq(merge_iter_key_view(defer_it), ref_k[stepped].view_of())
+                    assert std.bytes.eq(merge_iter_val_view(defer_it), ref_v[stepped].view_of())
+                    stepped += 1
+                }
+            }
+            assert stepped == ref_k.len() && !defer_it.has_pending_sst
+            let (sl_r, sl_b) = merge_scan_each_slots(db.mem, db.manifest, tables, db.slots, blobs, db.verified.view_of(), b"", b"", .All, snap, { _, _ => () })?
+            let (wh_r, wh_b) = merge_scan_while(db.mem, db.manifest, tables, blobs, b"", b"", .All, snap, { _, _ => true })?
+            assert sl_r == wh_r && sl_b == wh_b && sl_r == ref_st.rows && sl_b == ref_st.bytes
+            .None
+        } catch { e => .Some(e) }
+        et_close_res(move db, err)?
+    }
+}
