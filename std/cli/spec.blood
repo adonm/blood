@@ -526,48 +526,6 @@ priv fn shown_of(s: cli.Spec, hits: Vec<cli.Hit>, arg: u64) -> str {
     out
 }
 
-/// The `--help` row for a flag: `--[no-]primary, --[no-]alias` for bare aliases and `, <alias>`
-/// verbatim for exact-token aliases (`+i`, `-safe`); byte-identical to [[display]] with no aliases.
-priv fn flag_row(long: str, aliases: Vec<str>, negatable: bool) -> str {
-    let out: str = if negatable { "--[no-]$long" } else { "--$long" }
-    for alias in aliases {
-        if cli.internal.is_exact_alias(alias) {
-            out.push(", $alias")
-        } else if negatable {
-            out.push(", --[no-]$alias")
-        } else {
-            out.push(", --$alias")
-        }
-    }
-    out
-}
-
-/// The `--help` row for a value option: `--primary, --alias <METAVAR>` for bare aliases and
-/// `, <alias>` verbatim for exact-token aliases (one metavar after the last name; byte-identical to
-/// [[display]] when it has no aliases).
-priv fn option_row(a: cli.Arg, long: str, aliases: Vec<str>, arity: u8) -> str {
-    let out: str = "--$long"
-    for alias in aliases {
-        if cli.internal.is_exact_alias(alias) {
-            out.push(", $alias")
-        } else {
-            out.push(", --$alias")
-        }
-    }
-    out.push(" ${option_metavars(a, arity)}")
-    out
-}
-
-/// How `a` is written in `--help`'s Options rows: every long name it answers to, while usage
-/// lines and error messages keep [[display]]'s primary name only.
-priv fn display_help(a: cli.Arg) -> str {
-    match a.form {
-        ArgForm.Positional => display(a),
-        ArgForm.Flag { long, aliases, negatable, .. } => flag_row(long, aliases, negatable),
-        ArgForm.Option { long, aliases, arity, .. } => option_row(a, long, aliases, arity),
-    }
-}
-
 /// How a command is written in `--help`'s Commands rows: its name, then every alias
 /// (`get, info, show`); the name alone when it has none.
 priv fn cmd_left(c: cli.Cmd) -> str {
@@ -619,14 +577,8 @@ priv fn has_children(s: cli.Spec, cmd: u64) -> bool {
 /// after operands it cannot follow.
 pub fn usage(s: cli.Spec, cmd: cli.CmdId) -> str {
     let base: u64 = visible_cmd(s, cmd.id.to_u64())
-    let has_subs: bool = false
-    let has_def: bool = false
-    for i in 1..s.cmds.len() {
-        if s.cmds[i].parent == base {
-            if s.cmds[i].is_default { has_def = true } else { has_subs = true }
-            if has_subs && has_def { break }
-        }
-    }
+    let has_subs: bool = has_children(s, base)
+    let has_def: bool = default_child(s, base) != base
     let own_chain: Vec<u64> = if has_def { cmd_default_chain(s, base) } else { [base] }
     let path_str: str = cmd_path(s, base)
     let out: str = "Usage: ${path_str}"

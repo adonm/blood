@@ -295,8 +295,8 @@ test "Global Options deduplicates by claimed spellings rather than field name" {
     })
     let h2: str = cli.help(s, c2, cli.HelpLevel.Long)
     assert !h2.contains("Root quiet.")
-    assert h2.contains("Root depth.")
-    assert h2.contains("Root color.")
+    assert h2.contains("Root depth.") && h2.contains("-d <DEPTH>") && !h2.contains("-d, --depth")
+    assert h2.contains("Root color.") && h2.contains("--no-color") && !h2.contains("--[no-]color")
 }
 
 priv fn count_substr(hay: str, needle: str) -> u64 {
@@ -640,4 +640,46 @@ test "default action shadowing -h, --help, -V, and --version suppresses builtins
     assert sib_h2.contains("-h, --help  Print help\n") && !sib_h2.contains("--ver")
     let under_h2: str = cli.help(s, under, .Long)
     assert under_h2.contains("--ver, --version") && !under_h2.contains("Print version")
+}
+
+test "child explicit negate does not hide outer direct option, and filtered rows handle aliases and negate fallback" {
+    let s: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "mode", .Flag, cli.Attrs {
+        role: .Flag { short: "m", long: "mode", aliases: ["style"] },
+        help: "Root mode.",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "enc", .Maybe, cli.Attrs {
+        role: .Option { long: "enc", value_name: "ENC" },
+        opts: cli.ArgOptions { negate: ["--no-enc"] },
+        help: "Root encoding.",
+    })
+
+    // Child's `opts.negate: ["--mode"]` must NOT strip `--mode` from root's direct `-m, --mode`.
+    let c_neg: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "neg", "Neg.")
+    let _ = cli.arg(mut s, c_neg, "other", .Flag, cli.Attrs {
+        role: .Flag { long: "other" },
+        opts: cli.ArgOptions { negate: ["--mode"] },
+        help: "Child other.",
+    })
+    let m_neg: cli.Matches = cli.matches(s.clone(), ["neg", "--mode"])?
+    assert cli.texts(m_neg, cli.ROOT_CMD, "mode").len() == 1
+    assert cli.texts(m_neg, c_neg, "other").is_empty()
+    let neg_h: str = cli.help(s, c_neg, .Long)
+    assert neg_h.contains("-m, --mode, --style") && neg_h.contains("Root mode.")
+
+    // Child claiming `--enc` leaves root's `--no-enc` fallback (without `<ENC>`), and child
+    // claiming `--mode` filters root to `-m, --style`.
+    let c_part: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "part", "Part.")
+    let _ = cli.arg(mut s, c_part, "enc", .Flag, cli.Attrs {
+        role: .Flag { long: "enc" },
+        help: "Child enc flag.",
+    })
+    let _ = cli.arg(mut s, c_part, "mode", .Flag, cli.Attrs {
+        role: .Flag { long: "mode" },
+        help: "Child mode.",
+    })
+    let part_h: str = cli.help(s, c_part, .Long)
+    assert part_h.contains("-m, --style") && !part_h.contains("-m, --mode")
+    assert part_h.contains("--no-enc") && !part_h.contains("<ENC>")
+    assert accepts_argv(s, ["part", "--no-enc", "--style"])
 }
