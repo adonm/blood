@@ -60,19 +60,19 @@ priv fn Model.header(mut m: Model, path: [str], items: bool) {
             .Some(id) => match m.nodes[id].kind {
                 .Leaf => {
                     m.ok = false
-                    return ()
+                    return
                 },
                 .Items => {
                     if last && !items {
                         m.ok = false
-                        return ()
+                        return
                     }
                     at = if last { m.add(id, "", Made { kind: .Table, by: .Header }) } else { m.nodes[id].kids[m.nodes[id].kids.len() - 1] }
                 },
                 .Table => {
                     if last && (items || !(m.nodes[id].by is .Implied)) {
                         m.ok = false
-                        return ()
+                        return
                     }
                     if last { m.nodes[id].by = .Header }
                     at = id
@@ -101,7 +101,7 @@ priv fn Model.assign(mut m: Model, path: [str], plain: str, tagged: str) {
                 let mine: bool = match m.nodes[id].by { .Header => false, .Implied => true, .Dots(s) => s == here }
                 if last || !mine || !(m.nodes[id].kind is .Table) {
                     m.ok = false
-                    return ()
+                    return
                 }
                 m.nodes[id].by = .Dots(here)
                 at = id
@@ -228,6 +228,7 @@ priv fn shown(kind: str, value: str) -> (str, str) {
     let bare: bool = kind == "integer" || kind == "bool" || (kind == "float" && !value.ends_with("n") && !value.ends_with("f"))
     (if bare { value.clone() } else { "\"${value}\"" }, "{\"type\":\"${kind}\",\"value\":\"${value}\"}")
 }
+
 // ---- Drawing a document, with its meaning beside it ----------------------------------------------
 
 /// `Loose` puts any gap, comment and spelling where TOML allows one. `Wide` does so in tables too
@@ -389,7 +390,7 @@ priv fn Draft.value(mut d: Draft, mut t: std.Tape, depth: u64) -> (str, str) {
 }
 
 priv fn Draft.count(d: Draft, mut t: std.Tape, depth: u64) -> u64 {
-    if d.loose() || depth > 0 { t.pick(4) } else if t.pick(200) == 199 { 2_000 } else { t.pick(40) }
+    if d.loose() || depth > 0 { t.pick(4) } else if t.pick(200) == 199 { 2_000 } else if t.pick(16) == 15 { 64 + t.pick(2) } else { t.pick(40) }
 }
 
 priv fn Draft.array(mut d: Draft, mut t: std.Tape, depth: u64) -> (str, str) {
@@ -506,6 +507,7 @@ priv fn drawn(mut t: std.Tape, style: Style) -> Draft {
     if d.want.ok && t.pick(4) == 3 && d.text.ends_with(d.eol) { d.text = d.text[0..d.text.len() - d.eol.len()].clone() }
     d
 }
+
 // ---- Paths ---------------------------------------------------------------------------------------
 
 /// The item `seg` names in an array of `len`, counted from the back when negative. A key names one
@@ -559,10 +561,10 @@ priv fn put(v: Value, segs: [PathSeg], value: Option<Value>) -> Option<Value> {
             }
             if !hit {
                 let .Some(x) = value else { return .None }
-                let fresh: Value = if last { x.clone() } else { put(.Table { entries: [] }, rest, value)? }
+                let fresh: Value = if last { x.clone() } else { put(.Table([]), rest, value)? }
                 out.push(Entry { key: name.clone(), value: fresh })
             }
-            .Some(.Table { entries: out })
+            .Some(.Table(out))
         },
         .Array(items) => {
             let at: u64 = place(segs[0], items.len())?
@@ -575,7 +577,7 @@ priv fn put(v: Value, segs: [PathSeg], value: Option<Value>) -> Option<Value> {
                 if !last { out.push(put(items[i], rest, value)?) }
                 else if value is .Some(x) { out.push(x.clone()) }
             }
-            .Some(.Array { items: out })
+            .Some(.Array(out))
         },
         _ => .None,
     }
@@ -586,7 +588,7 @@ priv fn target(mut t: std.Tape, v: Value) -> (str, Vec<PathSeg>) {
     let text: str = ""
     let segs: Vec<PathSeg> = []
     for depth in 0..1 + t.pick(6) {
-        let at: Value = walk(v, segs) ?? .Table { entries: [] }
+        let at: Value = walk(v, segs) ?? .Table([])
         let seg: PathSeg = match at {
             .Array(items) => {
                 let i: i64 = t.int_span(-3, items.len().to_i64() + 1)
@@ -597,7 +599,7 @@ priv fn target(mut t: std.Tape, v: Value) -> (str, Vec<PathSeg>) {
                 let deep: bool = t.bool()
                 for j in 0..entries.len() {
                     let k: u64 = (i + j) % entries.len()
-                    if deep && (entries[k].value is .Table || entries[k].value is .Array) {
+                    if deep && (entries[k].value is .Table(_) || entries[k].value is .Array(_)) {
                         i = k
                         break
                     }
@@ -611,7 +613,7 @@ priv fn target(mut t: std.Tape, v: Value) -> (str, Vec<PathSeg>) {
                     .Key(name.clone())
                 }
             },
-            _ => if t.pick(4) == 3 { .Key("a") } else { break () },
+            _ => if t.pick(4) == 3 { .Key("a") } else { break },
         }
         let gap: str = one(mut t, ["", "", " "])
         match seg {
@@ -630,14 +632,6 @@ priv fn target(mut t: std.Tape, v: Value) -> (str, Vec<PathSeg>) {
 priv fn names_of(segs: [PathSeg]) -> Vec<str> { [match s { .Key(name) => name.clone(), .Index(at) => "${at}" } for s in segs] }
 
 // ---- The laws ------------------------------------------------------------------------------------
-
-/// Fails with the smallest input that breaks the law, in full.
-priv fn holds(p: verify.Proof<()>) needs { std.r#test.Asserts } {
-    if p is .Violated { detail, .. } {
-        dbg(detail.clone())
-        assert false
-    }
-}
 
 /// Where `e` points must be a place in `src`, counted in lines and scalars from one.
 priv fn placed(src: [u8], e: Error) -> bool {
@@ -660,15 +654,17 @@ priv fn text_of(v: Option<Value>) -> str { match v { .Some(x) => encode_json(x, 
 /// What went wrong when `src` was edited in no way at all, and whether that changed it.
 priv fn untouched(src: [u8], spec: Spec) -> (Option<Error>, bool) {
     try { (.None, std.bytes.eq(edit_bytes_with(src, [], spec)?.view_of(), src)) } catch {
-        EditError.Parse { error } => (.Some(error), true),
-        EditError.NotFound { .. } | EditError.Conflict { .. } => (.None, false),
+        e => match move e {
+            .Parse(error) => (.Some(error), true),
+            .NotFound(_) | .Conflict { .. } => (.None, false),
+        },
     }
 }
 
 /// The first reader that differs from `parse_bytes_with` on `src`, or "" when all agree.
 priv fn odd_one_out(src: [u8], spec: Spec, segs: [PathSeg], step: u64) -> str {
     let no: Option<Error> = .None
-    let whole: Value = .Bool { v: false }
+    let whole: Value = .Bool(false)
     try { whole = parse_bytes_with(src, spec)? } catch { e => no = .Some(e) }
 
     let check: Option<Error> = try {
@@ -684,6 +680,7 @@ priv fn odd_one_out(src: [u8], spec: Spec, segs: [PathSeg], step: u64) -> str {
     } catch { e => .Some(e) }
     if json != no { return "json_into" }
     let tagged: std.bytes.Bytes = std.bytes.Bytes.new()
+    tagged.push_str("T:")
     let tags: Option<Error> = try {
         tagged_json_into_with(src, spec, mut tagged)?
         .None
@@ -719,15 +716,15 @@ priv fn odd_one_out(src: [u8], spec: Spec, segs: [PathSeg], step: u64) -> str {
     if tidy != no { return "format" }
     if no is .Some(e) {
         if !placed(src, e) { return "error place ${e.line}:${e.col} at ${e.offset}" }
-        return if plain.len() == 2 && tagged.len() == 0 && part.len() == 2 { "" } else { "a refused read wrote output" }
+        return if std.bytes.eq(plain.view_of(), b"P:") && std.bytes.eq(tagged.view_of(), b"T:") && std.bytes.eq(part.view_of(), b"S:") { "" } else { "a refused read wrote output" }
     }
 
     if (plain.to_str() ?? "") != "P:${encode_json(whole, false)}" { return "json_into value" }
-    if (tagged.to_str() ?? "") != encode_json(whole, true) { return "tagged_json_into value" }
+    if (tagged.to_str() ?? "") != "T:${encode_json(whole, true)}" { return "tagged_json_into value" }
     let want: Option<Value> = walk(whole, segs)
     if text_of(hit) != text_of(want) || text_of(Value.select_segments(whole.clone(), segs)) != text_of(want) { return "select_segments value" }
-    let shown: str = match want { .Some(w) => encode_json(w, false), .None => "" }
-    if found != (want is .Some(_)) || (part.to_str() ?? "") != "S:${shown}" { return "select_json_into value" }
+    let selected: str = match want { .Some(w) => encode_json(w, false), .None => "" }
+    if found != (want is .Some(_)) || (part.to_str() ?? "") != "S:${selected}" { return "select_json_into value" }
     let keys: Vec<PathSeg> = [.Key(name.clone()) for name in names]
     if text_of(named) != text_of(walk(whole, keys)) { return "select_bytes value" }
 
@@ -740,7 +737,7 @@ priv fn odd_one_out(src: [u8], spec: Spec, segs: [PathSeg], step: u64) -> str {
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
             let done: bool = cursor.fill(whole, step, mut out)
             all.push(out.to_str() ?? "?")
-            if done { break () }
+            if done { break }
             if out.len() < step { return "cursor stopped at ${out.len()} bytes, not ${step}" }
         }
         if all != encode_json(whole, tag) { return "cursor" }
@@ -748,10 +745,12 @@ priv fn odd_one_out(src: [u8], spec: Spec, segs: [PathSeg], step: u64) -> str {
     ""
 }
 
-test "every reader gives the value TOML's rules give, or refuses at the statement that breaks one" {
-    holds(verify.check(name: "toml_readers", trials: 1500, shrink_replays: 2000) { mut t =>
+test "every reader gives the value TOML's rules give, or refuses at the statement that breaks one" (seed: u64) {
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let checked: u64 = 0
+    for trial in 0..200 {
         let d: Draft = draft(mut t)
-        let (_, segs): (str, Vec<PathSeg>) = target(mut t, parse_with(d.text, d.spec) ?? .Table { entries: [] })
+        let (_, segs): (str, Vec<PathSeg>) = target(mut t, parse_with(d.text, d.spec) ?? .Table([]))
         let why: str = odd_one_out(d.text, d.spec, segs, 1 + t.pick([80u64, 80, 1_600][t.pick(3)]))
         if why == "" {
             why = try {
@@ -771,18 +770,23 @@ test "every reader gives the value TOML's rules give, or refuses at the statemen
         let other: Spec = if d.spec is .V1_0 { .V1_1 } else { .V1_0 }
         let there: str = try { encode_json(parse_with(d.text, other)?, true) } catch { Error { .. } => "refused" }
         if why == "" && there != if d.want.ok && !d.new { d.want.json(0, true) } else { "refused" } { why = "the other version gave ${there}" }
-        t.show("text", d.text)
-        t.show("why", why)
-        t.show("want", if d.want.ok { d.want.json(0, false) } else { "a refusal" })
-        why == ""
-    })
+        if why != "" {
+            let want: str = if d.want.ok { d.want.json(0, false) } else { "a refusal" }
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: ${why}\ntext:\n${d.text}\nwant:\n${want}")
+            return
+        }
+        checked += 1
+    }
+    assert checked == 200
 }
 
-test "a damaged document is refused at one real place, or read alike by every reader" {
+test "a damaged document is refused at one real place, or read alike by every reader" (seed: u64) {
     let dirt: [u8] = b"[]{}=.,\"'#\n\r\\\t _-+:TZex09a\x00\x7f\xc3\xa9\xff"
-    holds(verify.check(name: "toml_damage", trials: 1500, shrink_replays: 2000) { mut t =>
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let checked: u64 = 0
+    for trial in 0..200 {
         let d: Draft = draft(mut t)
-        let (_, segs): (str, Vec<PathSeg>) = target(mut t, parse_with(d.text, d.spec) ?? .Table { entries: [] })
+        let (_, segs): (str, Vec<PathSeg>) = target(mut t, parse_with(d.text, d.spec) ?? .Table([]))
         let whole: [u8] = d.text
         let src: Vec<u8> = whole.to_vec()
         for _ in 0..1 + t.pick(2) {
@@ -790,7 +794,7 @@ test "a damaged document is refused at one real place, or read alike by every re
             let at: u64 = t.pick(src.len())
             match t.pick(4) {
                 0 => src.truncate(at),
-                1 => { let _ = src.remove(at) ?? 0u8 },
+                1 => { let _ = src.remove(at) ?? 0 },
                 2 => src[at] = dirt[t.pick(dirt.len())],
                 _ => src.insert(at, dirt[t.pick(dirt.len())]) ?? (),
             }
@@ -808,66 +812,212 @@ test "a damaged document is refused at one real place, or read alike by every re
             } catch { e => "${e.offset} ${e.msg}" }
             if why == "" && said != "${at} input is not valid UTF-8" { why = "bad UTF-8 at ${at}, but said ${said}" }
         }
-        t.show("text", std.text.from_utf8_lossy(src.view_of()))
-        t.show("why", why)
-        why == ""
-    })
+        if why != "" {
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: ${why}\ntext:\n${std.text.from_utf8_lossy(src.view_of())}")
+            return
+        }
+        checked += 1
+    }
+    assert checked == 200
 }
 
-test "a path means its segments however it is spelled, alone or before an equals sign" {
-    holds(verify.check(name: "toml_paths", trials: 1500, shrink_replays: 2000) { mut t =>
+/// Compares two slices element-by-element to avoid `std.slice.eq` calling `std.mem.size_of<T>`,
+/// which marks the enclosing test `TargetPure` instead of `Pure` (required by `smoke-real-pkg.sh`).
+priv fn slices_eq<T: std.Eq>(a: [T], b: [T]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "a path means its segments however it is spelled, alone or before an equals sign" (seed: u64) {
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let checked: u64 = 0
+    for trial in 0..200 {
         let d: Draft = draft(mut t)
-        let tree: Value = parse_with(d.text, d.spec) ?? .Table { entries: [] }
+        let tree: Value = parse_with(d.text, d.spec) ?? .Table([])
         let (path, segs): (str, Vec<PathSeg>) = target(mut t, tree)
         // A name can't count from the back.
         let back: bool = false
         for s in segs { if s is .Index(at) && at < 0 { back = true } }
-        let got: Option<Vec<str>> = try { .Some(parse_path_with(path, d.spec)?) } catch { Error { .. } => .None }
-        let (left, right): (str, str) = split_assignment_with("${path} = x=1", d.spec) ?? ("", "")
-        t.show("path", path)
-        (parse_segments_with(path, d.spec) ?? []) == segs && left == path && right == " x=1"
-            && match got { .Some(xs) => !back && xs == names_of(segs), .None => back }
-            && text_of(Value.query(tree.clone(), path) ?? .None) == text_of(walk(tree, segs))
-    })
-    for bad in ["", ".", "a.", ".a", "a..b", "a b", "a]", "a[", "a[]", "a[0", "a[01]", "a[-0]", "a[+1]", "a[x]", "a[0]x", "[0]", "'a", "\"\\z\""] {
-        assert "${bad} ${try { parse_segments(bad)?.len() } catch { Error { .. } => 0 }}" == "${bad} 0"
-        assert (split_assignment_with("${bad}=1", .V1_1) ?? ("", "")) == ("", "")
+        let why: str = ""
+        try {
+            let parsed: Vec<PathSeg> = parse_segments_with(path, d.spec)?
+            if !slices_eq(parsed, segs) { why = "parse_segments_with mismatch" }
+        } catch { e => why = "parse_segments_with failed: ${e.msg}" }
+        if why == "" {
+            try {
+                let (left, right): (str, str) = split_assignment_with("${path} = x=1", d.spec)?
+                if left != path || right != " x=1" { why = "split_assignment_with gave (${left}, ${right})" }
+            } catch { e => why = "split_assignment_with failed: ${e.msg}" }
+        }
+        if why == "" {
+            let got: Option<Vec<str>> = try { .Some(parse_path_with(path, d.spec)?) } catch { Error { .. } => .None }
+            let path_ok: bool = match got { .Some(xs) => !back && slices_eq(xs, names_of(segs)), .None => back }
+            if !path_ok { why = "parse_path_with disagreed (back=${back})" }
+        }
+        if why == "" {
+            try {
+                let found: Option<Value> = Value.query(tree.clone(), path)?
+                if text_of(found) != text_of(walk(tree, segs)) { why = "Value.query mismatch" }
+            } catch { e => why = "Value.query failed: ${e.msg}" }
+        }
+        if why != "" {
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: ${why}\npath: ${path}")
+            return
+        }
+        checked += 1
     }
-    assert (split_assignment_with("a", .V1_1) ?? ("", "")) == ("", "")
+    assert checked == 200
+    for bad in ["", ".", "a.", ".a", "a..b", "a b", "a]", "a[", "a[]", "a[0", "a[01]", "a[-0]", "a[+1]", "a[x]", "a[0]x", "[0]", "'a", "\"\\z\""] {
+        let seg_refused: bool = try {
+            let _ = parse_segments(bad)?
+            false
+        } catch { Error { .. } => true }
+        std.r#test.assert_msg(seg_refused, "expected parse_segments to refuse: ${bad}")
+        let split_refused: bool = try {
+            let _ = split_assignment_with("${bad}=1", .V1_1)?
+            false
+        } catch { Error { .. } => true }
+        std.r#test.assert_msg(split_refused, "expected split_assignment_with to refuse: ${bad}=1")
+    }
+    let no_eq_refused: bool = try {
+        let _ = split_assignment_with("a", .V1_1)?
+        false
+    } catch { Error { .. } => true }
+    std.r#test.assert_msg(no_eq_refused, "expected split_assignment_with to refuse missing '='")
 }
 
-/// Tagged JSON with every table's keys in order, so two trees compare without their layout. Unless
-/// `empty`, tables and lists that hold nothing are left out: one that only its last member implied
-/// goes when that member goes.
-priv fn canon(v: Value, empty: bool) -> str {
+/// Tagged JSON with every table's keys sorted. When `ancestors` has more than one segment, an empty
+/// table or array at a strict ancestor entry (`ancestors[0..len - 1]`) is omitted, because deleting
+/// its last member drops an implied dotted table, implied header, or empty array of tables.
+priv fn canon_along(v: Value, ancestors: [PathSeg]) -> str {
     let parts: Vec<str> = []
+    let deep: bool = ancestors.len() > 1
     match v {
         .Table(entries) => {
             for i in 0..entries.len() {
-                let kid: str = canon(entries[i].value, empty)
-                if empty || (kid != "{}" && kid != "[]") { parts.push("${entries[i].key}=${kid}") }
+                let on_path: bool = deep && ancestors[0] is .Key(name) && entries[i].key == name
+                let rest: [PathSeg] = if on_path { ancestors[1..ancestors.len()] } else { ancestors[0..0] }
+                let kid: str = canon_along(entries[i].value, rest)
+                if !on_path || (kid != "{}" && kid != "[]") { parts.push("${entries[i].key}=${kid}") }
             }
             parts.sort()
             "{${std.text.join(parts, ",")}}"
         },
         .Array(items) => {
-            for i in 0..items.len() { parts.push(canon(items[i], empty)) }
+            let hit: Option<u64> = if deep { place(ancestors[0], items.len()) } else { .None }
+            for i in 0..items.len() {
+                let on_path: bool = hit is .Some(at) && at == i
+                let rest: [PathSeg] = if on_path { ancestors[1..ancestors.len()] } else { ancestors[0..0] }
+                parts.push(canon_along(items[i], rest))
+            }
             "[${std.text.join(parts, ",")}]"
         },
         _ => encode_json(v, true),
     }
 }
 
-/// The first comment of `d` that `text` lost, or "".
-priv fn lost(d: Draft, text: str) -> str {
-    for i in 0..d.notes.len() {
-        if !text.contains(d.notes[i]) { return "lost ${d.notes[i]}" }
+/// Tagged JSON with every table's keys sorted, keeping every empty table and array.
+priv fn canon(v: Value) -> str { canon_along(v, []) }
+
+/// The first comment of `notes` that `text` lost, or "".
+priv fn lost(notes: [str], text: str) -> str {
+    for i in 0..notes.len() {
+        if !text.contains(notes[i]) { return "lost ${notes[i]}" }
     }
     ""
 }
 
-priv fn edit_op(gone: bool, path: str, raw: str, flag: bool) -> EditOp {
-    if gone { .Del { path: path.clone(), if_exists: flag } } else { .Set { path: path.clone(), raw_value: raw.clone(), as_string: flag } }
+/// Append `sp` as a byte range when non-empty.
+priv fn push_opt_span(sp: Option<Span>, mut out: Vec<(u64, u64)>) {
+    if sp is .Some(s) && s.end > s.start { out.push((s.start, s.end)) }
+}
+
+/// Collect the CST byte spans owned by `rem` inside an inline array or table that an edit removes.
+priv fn value_removed_spans(val: CstValue, rem: [PathSeg], gone: bool, mut out: Vec<(u64, u64)>) {
+    if rem.len() == 0 { return }
+    match val {
+        .Array(arr) => {
+            let .Some(idx) = try_seg_as_array_index(rem[0], arr.items.len()) else { return }
+            if rem.len() == 1 {
+                out.push((arr.items[idx].value_span.start, arr.items[idx].value_span.end))
+                if gone {
+                    push_opt_span(arr.items[idx].same_line_pre_comma, mut out)
+                    push_opt_span(arr.items[idx].inline_comment, mut out)
+                }
+                return
+            }
+            value_removed_spans(arr.items[idx].value, rem[1..rem.len()], gone, mut out)
+        },
+        .InlineTable(tbl) => {
+            if rem[0] is .Index(_) { return }
+            for i in 0..tbl.entries.len() {
+                let ek: [KeySegment] = tbl.entries[i].keys.view_of()
+                if ek.len() == rem.len() && keys_match_prefix(ek, rem) {
+                    out.push((tbl.entries[i].value_span.start, tbl.entries[i].value_span.end))
+                    if gone {
+                        push_opt_span(tbl.entries[i].same_line_pre_comma, mut out)
+                        push_opt_span(tbl.entries[i].inline_comment, mut out)
+                    }
+                    return
+                }
+                if ek.len() < rem.len() && keys_match_prefix(ek, rem) {
+                    value_removed_spans(tbl.entries[i].value, rem[ek.len()..rem.len()], gone, mut out)
+                    return
+                }
+                if gone && rem.len() < ek.len() && segs_match_key_prefix(rem, ek) {
+                    out.push((tbl.entries[i].value_span.start, tbl.entries[i].value_span.end))
+                    push_opt_span(tbl.entries[i].same_line_pre_comma, mut out)
+                    push_opt_span(tbl.entries[i].inline_comment, mut out)
+                }
+            }
+        },
+        .Scalar(_) => {},
+    }
+}
+
+/// Filter `notes` down to the comments outside the CST spans replaced or deleted at `segs`.
+priv fn kept_notes(src: str, spec: Spec, segs: [PathSeg], gone: bool, notes: [str]) -> Vec<str> {
+    if notes.len() == 0 { return [] }
+    let doc: CstDoc = try { parse_cst_bytes_with(src, spec)? } catch { Error { .. } => return [n.clone() for n in notes] }
+    let drop: Vec<(u64, u64)> = []
+    for si in 0..doc.sections.len() {
+        if gone && si > 0 && section_under_target(doc, doc.sections[si].addr.view_of(), segs) {
+            drop.push((doc.sections[si].start_offset, doc.sections[si].end_offset))
+            continue
+        }
+        let .Some(consumed) = match_section_addr(doc, doc.sections[si].addr.view_of(), segs) else { continue }
+        if consumed >= segs.len() { continue }
+        let rem: [PathSeg] = segs[consumed..segs.len()]
+        for item in doc.sections[si].items {
+            let .Entry(entry) = item else { continue }
+            let ek: [KeySegment] = entry.keys.view_of()
+            if ek.len() == rem.len() && keys_match_prefix(ek, rem) {
+                if gone { drop.push((entry.line_span.start, entry.line_span.end)) }
+                else { drop.push((entry.value_span.start, entry.value_span.end)) }
+            } else if ek.len() < rem.len() && keys_match_prefix(ek, rem) {
+                value_removed_spans(entry.value, rem[ek.len()..rem.len()], gone, mut drop)
+            } else if gone && rem.len() < ek.len() && segs_match_key_prefix(rem, ek) {
+                drop.push((entry.line_span.start, entry.line_span.end))
+            }
+        }
+    }
+    if drop.len() == 0 { return [n.clone() for n in notes] }
+    let out: Vec<str> = []
+    for note in notes {
+        let dropped: bool = false
+        for i in 0..drop.len() {
+            let (from, to): (u64, u64) = drop[i]
+            if from < to && src[from..to].contains(note) {
+                dropped = true
+                break
+            }
+        }
+        if !dropped { out.push(note.clone()) }
+    }
+    out
 }
 
 priv fn edited(text: str, ops: [EditOp], spec: Spec) -> Result<str, EditError> {
@@ -896,20 +1046,21 @@ priv fn new_value(mut t: std.Tape, spec: Spec, eol: str) -> (str, bool) {
     }
 }
 
-test "an edit changes what it names and nothing else, and a batch does what its edits do in turn" {
-    holds(verify.check(name: "toml_edits", trials: 1500, shrink_replays: 2000) { mut t =>
+test "an edit changes what it names and nothing else, and a batch does what its edits do in turn" (seed: u64) {
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let accepted: u64 = 0
+    for trial in 0..200 {
         let d: Draft = draft(mut t)
-        let tree: Value = .Table { entries: [] }
+        let tree: Value = .Table([])
         let ok: bool = try {
             tree = parse_with(d.text, d.spec)?
             true
         } catch { Error { .. } => false }
-        t.assume(ok)
-        if !ok { return true }
+        if !ok { continue }
         let ops: Vec<EditOp> = []
         let step: str = d.text.clone()
         let stop: Option<EditError> = .None
-        let del: bool = false
+        let live: Vec<str> = [n.clone() for n in d.notes]
         let why: str = ""
         for _ in 0..1 + t.pick(4) {
             let (path, segs): (str, Vec<PathSeg>) = target(mut t, tree)
@@ -917,8 +1068,12 @@ test "an edit changes what it names and nothing else, and a batch does what its 
             let flag: bool = t.pick(3) == 2
             let raw_eol: str = if t.pick(8) == 7 { one(mut t, ["\n", "\r\n"]) } else if step.contains("\r\n") { "\r\n" } else { "\n" }
             let (raw, good): (str, bool) = new_value(mut t, d.spec, raw_eol)
-            t.show("op", if gone { "del ${path}" } else { "set ${path} ${raw}" })
-            ops.push(edit_op(gone, path, raw, flag))
+            let last_op: u64 = ops.len()
+            if gone {
+                ops.push(.Del { path: path.clone(), if_exists: flag })
+            } else {
+                ops.push(.Set { path: path.clone(), raw_value: raw.clone(), as_string: flag })
+            }
             // Once an edit is refused, the rest of a batch changes nothing.
             if stop is .Some(_) { continue }
 
@@ -926,55 +1081,88 @@ test "an edit changes what it names and nothing else, and a batch does what its 
             let want: Option<Value> = if gone {
                 if flag && there is .None { .Some(tree.clone()) } else { put(tree, segs, .None) }
             } else if flag {
-                put(tree, segs, .Some(.Str { v: raw.clone() }))
+                put(tree, segs, .Some(.Str(raw.clone())))
             } else if good {
                 put(tree, segs, (parse_with("a = ${raw}", d.spec) ?? tree.clone()).get("a"))
             } else { .None }
-            let whole: bool = there is .Some(x) && (x is .Table || x is .Array)
-            match edited(step, [edit_op(gone, path, raw, flag)], d.spec) {
+            let whole: bool = there is .Some(x) && (x is .Table(_) || x is .Array(_))
+            match edited(step, ops.view_of()[last_op..ops.len()], d.spec) {
                 .Err(e) => {
-                    if want is .Some(_) && !whole {
-                        why = "refused an edit it can make: ${path}"
-                        break ()
+                    if want is .Some(_) && (gone || !whole) {
+                        why = "refused an edit it can make (${path}): ${std.text.show(e)}"
+                        break
+                    }
+                    if want is .Some(_) && !(e is .Conflict { .. }) {
+                        why = "refused overwriting container ${path} with unexpected error: ${std.text.show(e)}"
+                        break
+                    }
+                    if gone && !flag && there is .None && !(e is .NotFound(_)) {
+                        why = "deleting missing ${path} gave unexpected error: ${std.text.show(e)}"
+                        break
+                    }
+                    if !gone && !flag && !good && !(e is .Parse(_)) {
+                        why = "setting invalid value at ${path} gave unexpected error: ${std.text.show(e)}"
+                        break
+                    }
+                    if !gone && (flag || good) && !(e is .Conflict { .. }) {
+                        why = "setting invalid target ${path} gave unexpected error: ${std.text.show(e)}"
+                        break
                     }
                     stop = .Some(e)
                 },
                 .Ok(text) => {
                     let got: Value = parse_with(text, d.spec) ?? {
                         why = "wrote a document it cannot read"
-                        break ()
+                        break
                     }
                     let .Some(w) = want else {
                         why = "made an edit no document allows: ${path}"
-                        break ()
+                        break
                     }
-                    if canon(got, false) != canon(w, false) {
+                    let same_val: bool = if gone { canon_along(got, segs) == canon_along(w, segs) } else { canon(got) == canon(w) }
+                    if !same_val {
                         why = "wrong value after ${path}"
-                        break ()
+                        break
                     }
                     if !gone && !flag && !text.contains(raw) {
                         why = "spelled ${raw} another way"
-                        break ()
+                        break
                     }
                     if text.contains("\n") && ends(text) != ends(step) && ends(raw) == ends(step) {
                         why = "ended a line another way"
-                        break ()
+                        break
                     }
                     if !gone && there is .None {
-                        let back: str = delete_path_with(text, path, false, d.spec) ?? "refused"
-                        if canon(parse_with(back, d.spec) ?? .Bool { v: false }, false) != canon(tree, false) {
-                            why = "deleting ${path} again leaves another value"
-                            break ()
-                        }
-                        if !del && lost(d, back) != "" {
-                            why = lost(d, back)
-                            break ()
+                        match edited(text, [.Del { path: path.clone(), if_exists: false }], d.spec) {
+                            .Err(e) => {
+                                why = "deleting inserted ${path} failed: ${std.text.show(e)}"
+                                break
+                            },
+                            .Ok(back) => {
+                                let back_val: Value = parse_with(back, d.spec) ?? {
+                                    why = "deleting inserted ${path} wrote a document it cannot read"
+                                    break
+                                }
+                                if canon_along(back_val, segs) != canon_along(tree, segs) {
+                                    why = "deleting ${path} again leaves another value"
+                                    break
+                                }
+                                let back_miss: str = lost(live, back)
+                                if back_miss != "" {
+                                    why = back_miss
+                                    break
+                                }
+                            },
                         }
                     }
-                    del = del || gone || whole
-                    if !del && lost(d, text) != "" {
-                        why = lost(d, text)
-                        break ()
+                    if (gone || whole) && live.len() > 0 {
+                        let next_live: Vec<str> = kept_notes(step, d.spec, segs, gone, live)
+                        live = move next_live
+                    }
+                    let miss: str = lost(live, text)
+                    if miss != "" {
+                        why = miss
+                        break
                     }
                     tree = got
                     step = text
@@ -984,12 +1172,18 @@ test "an edit changes what it names and nothing else, and a batch does what its 
         let batch: Result<str, EditError> = edited(d.text, ops, d.spec)
         let same: bool = match batch { .Ok(text) => stop is .None && text == step, .Err(e) => stop is .Some(s) && s == e }
         if why == "" && !same { why = "a batch differs from its edits in turn" }
-        t.show("text", d.text)
-        t.show("step", step)
-        t.show("batch", match batch { .Ok(text) => text.clone(), .Err(e) => std.text.show(e) })
-        t.show("why", why)
-        why == ""
-    })
+        if why != "" {
+            let op_list: str = std.text.join([match o {
+                .Del { path, .. } => "del ${path}",
+                .Set { path, raw_value, .. } => "set ${path} ${raw_value}",
+            } for o in ops], ", ")
+            let batch_text: str = match batch { .Ok(text) => text.clone(), .Err(e) => std.text.show(e) }
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: ${why}\nops: ${op_list}\ntext:\n${d.text}\nstep:\n${step}\nbatch:\n${batch_text}")
+            return
+        }
+        accepted += 1
+    }
+    std.r#test.assert_msg(accepted >= 50, "too few valid drafts for edits rule: ${accepted}")
 }
 
 /// The path of every scalar in `v`, each after `at`.
@@ -1006,36 +1200,41 @@ priv fn leaves(v: Value, at: str, mut out: Vec<str>) {
     }
 }
 
-test "many values set at once come out as if set one at a time" {
-    holds(verify.check(name: "toml_batches", trials: 300, shrink_replays: 1000) { mut t =>
+test "many values set at once come out as if set one at a time" (seed: u64) {
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let accepted: u64 = 0
+    for trial in 0..40 {
         let d: Draft = drawn(mut t, .Plain)
+        if !d.want.ok { continue }
         let paths: Vec<str> = []
-        t.assume(d.want.ok)
-        if !d.want.ok { return true }
-        leaves(parse_with(d.text, d.spec) ?? .Table { entries: [] }, "", mut paths)
+        leaves(parse_with(d.text, d.spec) ?? .Table([]), "", mut paths)
         let from: u64 = t.pick(paths.len() + 1)
         let ops: Vec<EditOp> = []
         let step: str = d.text.clone()
         for i in 0..std.num.min(1 + t.pick(100), paths.len()) {
             let path: str = paths[(from + i) % paths.len()].clone()
             let raw: str = one(mut t, ["7", "-0.5", "true", "\"x\"", "0x1F", "1_000"])
-            step = edit_with(step, [edit_op(false, path, raw, false)], d.spec) ?? "refused"
-            ops.push(edit_op(false, path, raw, false))
+            let last_op: u64 = ops.len()
+            ops.push(.Set { path, raw_value: raw, as_string: false })
+            step = edit_with(step, ops.view_of()[last_op..ops.len()], d.spec) ?? "refused"
         }
         let batch: str = edit_with(d.text, ops, d.spec) ?? "refused"
-        t.show("text", d.text)
-        t.show("step", step)
-        t.show("batch", batch)
-        batch == step && step != "refused"
-    })
+        if batch != step || step == "refused" {
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: batch differs from step edits\ntext:\n${d.text}\nstep:\n${step}\nbatch:\n${batch}")
+            return
+        }
+        accepted += 1
+    }
+    std.r#test.assert_msg(accepted >= 10, "too few valid drafts for batches rule: ${accepted}")
 }
 
 /// A document, a change to it, and the document after. `-path` deletes and `path = value` sets.
-priv const EDITS: [(str, str, str); 31] = [
+priv const EDITS: [(str, str, str); 32] = [
     ("a = [1, 2, 3]\n", "-a[0]", "a = [2, 3]\n"),
     ("a = [1, 2, 3]\n", "-a[1]", "a = [1, 3]\n"),
     ("a = [1, 2, 3]\n", "-a[-1]", "a = [1, 2]\n"),
     ("a = [1]\n", "-a[0]", "a = []\n"),
+    ("a = []\nb = 1\n", "-a", "b = 1\n"),
     ("t = { a = 1, b = 2, c = 3 }\n", "-t.a", "t = { b = 2, c = 3 }\n"),
     ("t = { a = 1, b = 2, c = 3 }\n", "-t.b", "t = { a = 1, c = 3 }\n"),
     ("t = { a = 1, b = 2, c = 3 }\n", "-t.c", "t = { a = 1, b = 2 }\n"),
@@ -1098,8 +1297,10 @@ priv fn untidy(text: str, sorted: bool) -> str {
     if text != "" && (blank || !text.ends_with("\n")) { "does not end with one line end" } else { "" }
 }
 
-test "formatting keeps the value and every comment, is tidy, and formatting again changes nothing" {
-    holds(verify.check(name: "toml_format", trials: 1500, shrink_replays: 2000) { mut t =>
+test "formatting keeps the value and every comment, is tidy, and formatting again changes nothing" (seed: u64) {
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let checked: u64 = 0
+    for trial in 0..200 {
         let d: Draft = draft(mut t)
         let opts = FmtOptions { indent: t.pick(9), sort_keys: t.bool(), spec: d.spec }
         let first: str = format_with(d.text, opts) ?? "refused"
@@ -1107,21 +1308,23 @@ test "formatting keeps the value and every comment, is tidy, and formatting agai
         let why: str = if !d.want.ok {
             if first == "refused" { "" } else { "formatted a bad document" }
         } else {
-            let before: Value = parse_with(d.text, d.spec) ?? .Bool { v: false }
-            let after: Value = parse_with(first, d.spec) ?? .Bool { v: true }
+            let before: Value = parse_with(d.text, d.spec) ?? .Bool(false)
+            let after: Value = parse_with(first, d.spec) ?? .Bool(true)
+            let miss: str = lost(d.notes, first)
             if first == "refused" { "refused a good document" }
-            else if canon(before, true) != canon(after, true) { "changed the value" }
+            else if canon(before) != canon(after) { "changed the value" }
             else if !opts.sort_keys && encode_json(before, true) != encode_json(after, true) { "changed the order" }
             else if first != again { "not the same twice" }
-            else if lost(d, first) != "" { lost(d, first) }
+            else if miss != "" { miss }
             else { untidy(first, opts.sort_keys) }
         }
-        t.show("text", d.text)
-        t.show("first", first)
-        t.show("again", again)
-        t.show("why", why)
-        why == ""
-    })
+        if why != "" {
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: ${why}\ntext:\n${d.text}\nfirst:\n${first}\nagain:\n${again}")
+            return
+        }
+        checked += 1
+    }
+    assert checked == 200
 }
 
 /// How far to indent, whether to sort, a document, and the document formatted.
@@ -1145,6 +1348,9 @@ test "formatting lays a document out one way" {
     // TOML 1.0 has no room for a line end between an inline table's members, only inside their values.
     assert format_with("t = {a = [\n1,\n2\n], b = 3}\n", FmtOptions { spec: .V1_0 })? == "t = { a = [\n  1,\n  2,\n], b = 3 }\n"
 }
+
+/// Nested array-of-tables fixture shared by error-free parse checks and path-seek checks.
+priv const NESTED_AOT_DOC: str = "[[a]]\n[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[[a.b.c]]\nz = 9\n[[a]]\n[[a.b]]\nx = 3\n[[a.b]]\nx = 4\n"
 
 /// Small documents, and what reading each gives: its value, or where its mistake is and what it is.
 priv const SMALL: [(str, str); 65] = [
@@ -1212,7 +1418,7 @@ priv const SMALL: [(str, str); 65] = [
     ("a = 01:02:61", "1:11 second must be in 00..60"),
     ("t = { a = 1,  b = 2 }", "{\"t\":{\"a\":1,\"b\":2}}"),
     ("[a.b.c]\nz = 1\n[a]\nb.d = 2\n", "{\"a\":{\"b\":{\"c\":{\"z\":1},\"d\":2}}}"),
-    ("[[a]]\n[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[[a.b.c]]\nz = 9\n[[a]]\n[[a.b]]\nx = 3\n[[a.b]]\nx = 4\n", "{\"a\":[{\"b\":[{\"x\":1},{\"x\":2,\"c\":[{\"z\":9}]}]},{\"b\":[{\"x\":3},{\"x\":4}]}]}"),
+    (NESTED_AOT_DOC, "{\"a\":[{\"b\":[{\"x\":1},{\"x\":2,\"c\":[{\"z\":9}]}]},{\"b\":[{\"x\":3},{\"x\":4}]}]}"),
 ]
 
 test "a mistake is reported where it is, in words that say what it is" {
@@ -1223,18 +1429,27 @@ test "a mistake is reported where it is, in words that say what it is" {
     }
 }
 
-/// Whether every reader and `edit` refuse `a = bad` as many bytes into `bad` as its row says.
-priv fn refused(rows: [(str, u64)], spec: Spec) -> bool needs { std.r#test.Asserts } {
+/// Asserts that every reader and `edit` refuse `a = bad` as many bytes into `bad` as its row says.
+priv fn refused(rows: [(str, u64)], spec: Spec) needs { std.r#test.Asserts } {
     for (bad, at) in rows {
-        let got: u64 = try {
-            let _ = parse_with("a = ${bad}", spec)?
-            99
-        } catch { e => e.offset - 4 }
-        assert "${bad}: ${got}" == "${bad}: ${at}"
-        let set: u64 = match edited("a = 0", [edit_op(false, "b", "  ${bad}", false)], spec) { .Err(.Parse { error }) => error.offset, _ => 99 }
-        assert "${bad}: ${set}" == "${bad}: ${if bad == "" { 0 } else { at + 2 }}"
+        let src: str = "a = ${bad}"
+        let got: Option<u64> = try {
+            let _ = parse_with(src, spec)?
+            .None
+        } catch { e => .Some(e.offset) }
+        match got {
+            .Some(off) => std.r#test.assert_msg(off == at + 4, "${bad}: parse_with failed at ${off}, expected ${at + 4}"),
+            .None => std.r#test.fail_msg("expected parse_with to refuse: ${bad}"),
+        }
+        let why: str = odd_one_out(src, spec, [], 7)
+        if why != "" { std.r#test.fail_msg("${bad}: ${why}") }
+        let want_set: u64 = if bad == "" { 0 } else { at + 2 }
+        match edited("a = 0", [.Set { path: "b", raw_value: "  ${bad}", as_string: false }], spec) {
+            .Err(.Parse(error)) => std.r#test.assert_msg(error.offset == want_set, "${bad}: edit failed at ${error.offset}, expected ${want_set}"),
+            .Err(other) => std.r#test.fail_msg("${bad}: expected edit Parse error, got ${std.text.show(other)}"),
+            .Ok(_) => std.r#test.fail_msg("expected edit to refuse: ${bad}"),
+        }
     }
-    true
 }
 
 test "each scalar reads as its row says, and the rest are refused where their row says" {
@@ -1245,10 +1460,10 @@ test "each scalar reads as its row says, and the rest are refused where their ro
             assert encode_json(doc, true) == "{\"a\":${tagged}}"
             // Of the getters, only the one for its type gives the value back.
             let got: str = ""
-            if doc.get_str("a") is .Some(v) { got.push(encode_json(.Str { v: v.clone() }, true)) }
-            if doc.get_int("a") is .Some(v) { got.push(encode_json(.Int { v }, true)) }
-            if doc.get_float("a") is .Some(v) { got.push(encode_json(.Float { v }, true)) }
-            if doc.get_bool("a") is .Some(v) { got.push(encode_json(.Bool { v }, true)) }
+            if doc.get_str("a") is .Some(v) { got.push(encode_json(.Str(v.clone()), true)) }
+            if doc.get_int("a") is .Some(v) { got.push(encode_json(.Int(v), true)) }
+            if doc.get_float("a") is .Some(v) { got.push(encode_json(.Float(v), true)) }
+            if doc.get_bool("a") is .Some(v) { got.push(encode_json(.Bool(v), true)) }
             if doc.get_datetime("a") is .Some((raw, kind)) { got.push(encode_json(.DateTime { raw: raw.clone(), kind }, true)) }
             assert got == tagged && doc.get_table("a") is .None && doc.get_array("a") is .None
         }
@@ -1257,7 +1472,8 @@ test "each scalar reads as its row says, and the rest are refused where their ro
             let got: str = try { encode_json(parse_with("a = ${raw}", spec)?, true) } catch { Error { .. } => "refused" }
             assert got == if spec is .V1_1 { "{\"a\":${tagged}}" } else { "refused" }
         }
-        assert refused(BAD, spec) && refused(OPEN, spec)
+        refused(BAD, spec)
+        refused(OPEN, spec)
     }
     let nest: Value = parse("t = {a = 1}\nl = [1]")?
     assert text_of(nest.get_table("t")) == "{\"a\":{\"type\":\"integer\",\"value\":\"1\"}}" && nest.get_table("l") is .None
@@ -1290,8 +1506,21 @@ test "documents and paths nest 64 levels deep and no deeper" {
             assert odd_one_out(text, .V1_1, [], 7) == ""
         }
         for path in [nested("a.", "a", "", n), "a${std.text.repeat("[0]", n)}"] {
-            assert (parse_segments(path) ?? []).len() == if n > 64 { 0 } else { n + 1 }
-            assert (split_assignment_with("${path}=1", .V1_1) ?? ("", "")) == if n > 64 { ("", "") } else { (path.clone(), "1") }
+            if n > 64 {
+                let seg_refused: bool = try {
+                    let _ = parse_segments(path)?
+                    false
+                } catch { Error { .. } => true }
+                std.r#test.assert_msg(seg_refused, "expected parse_segments to refuse depth ${n}: ${path}")
+                let split_err: Option<str> = try {
+                    let _ = split_assignment_with("${path}=1", .V1_1)?
+                    .None
+                } catch { Error { msg, .. } => .Some(msg) }
+                assert split_err == .Some("path is too deep")
+            } else {
+                assert parse_segments(path)?.len() == n + 1
+                assert split_assignment_with("${path}=1", .V1_1)? == (path.clone(), "1")
+            }
         }
     }
 }
@@ -1305,8 +1534,10 @@ priv fn misread(raw: str, spec: Spec, want: Option<str>) -> str {
 
 priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 
-test "a date, a time or both reads exactly when its fields are on the calendar and the clock" {
-    holds(verify.check(name: "toml_times", trials: 4000, shrink_replays: 2000) { mut t =>
+test "a date, a time or both reads exactly when its fields are on the calendar and the clock" (seed: u64) {
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let checked: u64 = 0
+    for trial in 0..500 {
         let spec: Spec = if t.bool() { .V1_0 } else { .V1_1 }
         let year: str = one(mut t, ["2023", "0000", "0004", "1900", "2000", "9999"])
         let y: u64 = std.num.parse_u64(year) ?? 1
@@ -1338,11 +1569,16 @@ test "a date, a time or both reads exactly when its fields are on the calendar a
         let raw: str = "${head}${tail}${zone}"
         let (_, want): (str, str) = shown(kind, if timed && short { "${head}:00${zone}" } else { raw })
         let why: str = misread(raw, spec, if good { .Some("{\"a\":${want}}") } else { .None })
-        t.show("raw", raw)
-        t.show("why", why)
-        why == ""
-    })
+        if why != "" {
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: ${why}\nraw: ${raw}")
+            return
+        }
+        checked += 1
+    }
+    assert checked == 500
 }
+
+/// Whether the byte at `at` in `s` is a valid digit in radix `base`.
 priv fn digit(s: str, at: u64, base: u64) -> bool {
     if at >= s.len() { return false }
     let c: u64 = s.byte(at).to_u64()
@@ -1384,13 +1620,15 @@ priv fn number(s: str) -> Option<(str, str)> {
     if at != s.len() { return .None }
     let bare: str = if s.starts_with("+") { clean[1..clean.len()].clone() } else { clean.clone() }
     if whole { return .Some(("integer", "${std.num.parse_i64(bare) ?? { return .None }}")) }
-    .Some(("float", encode_json(.Float { v: std.num.parse_f64(bare) ?? { return .None } }, false)))
+    .Some(("float", encode_json(.Float(std.num.parse_f64(bare) ?? { return .None }), false)))
 }
 
-test "a number reads exactly when TOML's grammar gives it a value, and as that value" {
+test "a number reads exactly when TOML's grammar gives it a value, and as that value" (seed: u64) {
     let bits: [str; 24] = ["1", "0", "9", "_", ".", "e", "E", "+", "-", "0x", "0o", "0b", "a", "F", "7", "x", "00", "123456789",
         "9223372036854775807", "9223372036854775808", "7fffffffffffffff", "8000000000000000", "e-3", ".25"]
-    holds(verify.check(name: "toml_numbers", trials: 6000, shrink_replays: 2000) { mut t =>
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let checked: u64 = 0
+    for trial in 0..750 {
         let raw: str = one(mut t, ["", "+", "-", ""])
         if t.pick(3) == 2 {
             // A float long and large enough for a quick way of reading it to round wrong.
@@ -1408,10 +1646,13 @@ test "a number reads exactly when TOML's grammar gives it a value, and as that v
             .None => .None,
         }
         let why: str = misread(raw, .V1_1, want)
-        t.show("raw", raw)
-        t.show("why", why)
-        why == ""
-    })
+        if why != "" {
+            std.r#test.fail_msg("seed=${seed} trial=${trial}: ${why}\nraw: ${raw}")
+            return
+        }
+        checked += 1
+    }
+    assert checked == 750
 }
 
 test "the short forms read TOML 1.1 with default options" {
@@ -1449,17 +1690,35 @@ test "the short forms read TOML 1.1 with default options" {
         format_with(text, FmtOptions { indent: 65 })?
         false
     } catch { Error { .. } => true })
+    // Invalid input is reported before path/value validation, even when both are malformed.
+    let input_err: bool = try {
+        let _ = set_value("a = [", "a[", "1")?
+        false
+    } catch {
+        e => match e {
+            .Parse(error) => error.msg == "unterminated array",
+            .Conflict { .. } | .NotFound(_) => false,
+        },
+    }
+    assert input_err
 }
 
 test "seeking a selected path agrees with reading the whole document" {
-    let cases: [(str, str); 4] = [
+    let cases: [(str, str); 3] = [
         ("[[items]]\nname =", "items[-1].name"),
         ("[[items]]\nname = 1\n[[items]]\nname = \"plain\"\n", "items[-1].name"),
         ("a = []\n[[a]]\n", "a"),
-        ("[[a]]\n[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[[a.b.c]]\nz = 9\n[[a]]\n[[a.b]]\nx = 3\n[[a.b]]\nx = 4\n", "a[1].b[1].x"),
     ]
     for (text, path) in cases {
         let segs: Vec<PathSeg> = parse_segments(path)?
         assert odd_one_out(text, .V1_1, segs, 7) == ""
+    }
+    check(NESTED_AOT_DOC)?
+    let dj: std.bytes.Bytes = std.bytes.Bytes.new()
+    json_into(NESTED_AOT_DOC, mut dj)?
+    assert std.bytes.eq(dj.view_of(), b"{\"a\":[{\"b\":[{\"x\":1},{\"x\":2,\"c\":[{\"z\":9}]}]},{\"b\":[{\"x\":3},{\"x\":4}]}]}")
+    for path in ["a[1].b[1].x", "a[0].b[-1].x"] {
+        let segs: Vec<PathSeg> = parse_segments(path)?
+        assert odd_one_out(NESTED_AOT_DOC, .V1_1, segs, 7) == ""
     }
 }

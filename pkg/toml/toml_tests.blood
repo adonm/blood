@@ -1038,6 +1038,71 @@ test "format_toml_string <= 21-byte SSO fast path preserves TOML escapes and mov
     assert r1 == "\"abcdefghijklmnopqrstu\"" && r2 == "\"0123456789012345678901234567890123456789012345678901234567890123\""
 }
 
+test "wave2 scan_plain_array_tree boundaries, order, and error offsets" {
+    for sz in [0u64, 1u64, 31u64, 32u64, 33u64, 64u64, 65u64] {
+        let a: str = "xs = ["
+        let want_s: str = "{\"xs\":["
+        for i in 0u64..sz {
+            if i > 0u64 { a.push(", "); want_s.push(",") }
+            a.push("\"v${i}\"")
+            want_s.push("\"v${i}\"")
+        }
+        a.push("]\n")
+        want_s.push("]}")
+        assert encode_json(parse(a)?, false) == want_s
+        if sz > 0u64 {
+            let at: str = "xs = ["
+            let want_i: str = "{\"xs\":["
+            for i in 0u64..sz {
+                if i > 0u64 { want_i.push(",") }
+                at.push("${i},\n")
+                want_i.push("${i}")
+            }
+            at.push("]\n")
+            want_i.push("]}")
+            assert encode_json(parse(at)?, false) == want_i
+        }
+    }
+    let mix: str = "m = [0.5, -0.0, 1_024, 0xff, true, false, 'lit']\nc = [1, # mid\n 2, [3, 4]]\n"
+    let mv: Value = parse(mix)?
+    assert len_is(mv, "m", 7u64) && len_is(mv, "c", 3u64)
+    let .Some(ma) = mv.get_array("m") else { assert false; return }
+    let Value.Float(m0) = ma[0] else { assert false; return }
+    assert m0 == 0.5
+    let Value.Float(m_nz) = ma[1] else { assert false; return }
+    assert m_nz.to_bits() == 0x8000_0000_0000_0000u64
+    let Value.Int(m2) = ma[2] else { assert false; return }
+    let Value.Int(m3) = ma[3] else { assert false; return }
+    let Value.Bool(m4) = ma[4] else { assert false; return }
+    let Value.Bool(m5) = ma[5] else { assert false; return }
+    let Value.Str(m6) = ma[6] else { assert false; return }
+    assert m2 == 1024i64 && m3 == 255i64 && m4 && !m5 && m6 == "lit"
+    let .Some(cv) = mv.get("c") else { assert false; return }
+    assert encode_json(cv, false) == "[1,2,[3,4]]"
+
+    let nest33: str = "n = ["
+    let want_n: str = "{\"n\":["
+    for i in 0u64..32u64 { nest33.push("${i}, "); want_n.push("${i},") }
+    nest33.push("[99]]\n")
+    want_n.push("[99]]}")
+    assert encode_json(parse(nest33)?, false) == want_n
+
+    let bad33: str = "n = ["
+    for i in 0u64..32u64 { bad33.push("${i}, ") }
+    let bad33_off: u64 = bad33.len()
+    bad33.push("bad]\n")
+    let .Some(e33) = error_of(bad33) else { assert false; return }
+    assert e33.offset == bad33_off
+    let .Some(e0) = error_of("n = [bad]\n") else { assert false; return }
+    assert e0.offset == 5u64
+    let .Some(e2) = error_of("n = [1, 2, bad]\n") else { assert false; return }
+    assert e2.offset == 11u64
+    let .Some(esep) = error_of("n = [1 2]\n") else { assert false; return }
+    assert esep.offset == 7u64
+    let .Some(eeof) = error_of("n = [1, 2\n") else { assert false; return }
+    assert eeof.offset == 10u64
+}
+
 test "wave2 scan_keep_scalar_at Clinger floats, radix ints, and rejects" {
     // Verify fast-path vs fallback split directly around Clinger's exp in [-22, 22] and <= 15 digits.
     // Note: flen = 1 folds into exp = -flen + ev, so 1.0e-21 -> exp=-22 (fast) and 1.0e23 -> exp=22 (fast).
@@ -1385,6 +1450,35 @@ test "Seek-to-JSON flat path matches parse for tables and AoT while leaving JSON
     assert d_aot.field_pool.len() == 0u64
     assert !d_aot.field_pool_reserved
     assert d_aot.nodes.len() <= 8u64
+}
+
+test "JSON Doc fallback keeps fields_private sticky across packed AoT reuse" {
+    let src: str = "[[p]]\n"
+    let want: str = "{\"p\":[{"
+    for i in 0u64..33u64 {
+        src.push("k${i} = ${i}\n")
+        if i > 0u64 { want.push(",") }
+        want.push("\"k${i}\":${i}")
+    }
+    src.push("[[p]]\nsmall = 1\n[p.meta]\nk = 2\n")
+    want.push("},{\"small\":1,\"meta\":{\"k\":2}}]}")
+    assert encode_json(parse(src)?, false) == want
+    let jb = std.bytes.Bytes.new()
+    json_into(src, mut jb)?
+    assert std.bytes.eq(jb.view_of(), want)
+    let tb = std.bytes.Bytes.new()
+    tagged_json_into_with(src, .V1_1, mut tb)?
+    assert std.bytes.eq(tb.view_of(), encode_json(parse(src)?, true))
+    let d: Doc = parse_raw_doc(src, .Json, .Json, [])?
+    let p_field: Field = d.nodes[ROOT.raw].fields[0]
+    assert (p_field.end_tag & 7u64) == TAG_ARRAY
+    let aid: u64 = p_field.payload
+    assert d.arrays[aid].items.len() == 1u64
+    let first_item: NodeId = d.arrays[aid].items[0]
+    let item_raw: u64 = first_item.raw
+    assert d.nodes[item_raw].fields_private
+    assert d.nodes[item_raw].pool_len == 0u64
+    assert d.nodes[item_raw].fields.len() >= 2u64
 }
 
 test "JSON Doc fallback aborts zero-byte streams without truncating sibling pooled bytes" {
