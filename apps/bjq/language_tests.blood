@@ -268,9 +268,8 @@ priv const STRINGS: [(str, str, str); 40] = [
     ("split(\",\")", "\"\"", "[]"), ("split(\"\")", "\"\"", "[]"),
     ("split(\"\")", "\"abc\"", "[\"a\",\"b\",\"c\"]"), ("split(\"\")", "\"café🚀\"", "[\"c\",\"a\",\"f\",\"é\",\"🚀\"]"),
 ]
-priv const STRINGS_NULL: [(str, str); 25] = [
-    ("contains(null)", "true"), ("1e30 % 3", "1"), ("-1e30 % 3", "-2"), ("-(1e30 % 3)", "-1"),
-    ("5 % 1e30", "5"), ("(-6) % 3", "0"), ("-6 % 3", "0"), ("-(6 % 3)", "-0"),
+priv const STRINGS_NULL: [(str, str); 18] = [
+    ("contains(null)", "true"),
     ("\"aaaa\" | indices(\"aa\")", "[0,1,2]"), ("\"h\u{e9}llo\" | indices(\"l\")", "[2,3]"),
     ("\"h\u{e9}llo\" | [index(\"l\"), rindex(\"l\"), index(\"\u{e9}\"), rindex(\"o\")]", "[2,3,1,4]"),
     ("\"😀😁😀😁😀\" | [indices(\"😀😁\"), index(\"😀😁\"), rindex(\"😀😁\")]", "[[0,2],0,2]"),
@@ -283,13 +282,9 @@ priv const STRINGS_NULL: [(str, str); 25] = [
     ("\"foo\" | ltrimstr(\"x\")", "\"foo\""), ("\"  x  \" | ltrim", "\"x  \""),
     ("\"  x  \" | rtrim", "\"  x\""), ("\"  x  \" | ltrim | rtrim", "\"x\""),
 ]
-test "string builtins, contains, has and value_mod match jq" {
+test "string builtins, contains and has match jq" {
     check_eval(STRINGS)?
     check_null(STRINGS_NULL)?
-    let nan_val: Value = .Number(std.json.Number { text: "NaN" })
-    let one_val: Value = .Number(std.json.Number { text: "1" })
-    assert value_mod(nan_val, one_val)? is .Number(std.json.Number { text: "+nan" })
-    assert value_mod(one_val, nan_val)? is .Number(std.json.Number { text: "+nan" })
 }
 
 priv const CONV: [(str, str, str); 25] = [
@@ -381,8 +376,10 @@ priv const ARITH: [(str, str, str); 11] = [
     // GitHub issue #241: * / % associate left to right.
     ("10 / . * 3", "5", "6"),
 ]
-priv const ARITH_NULL: [(str, str); 37] = [
+priv const ARITH_NULL: [(str, str); 44] = [
     ("1 + 2 * 3, (1 + 2) * 3, 7 % 3, 7 / 2, -7 % 3, -7 / 2", "7\n9\n1\n3.5\n-1\n-3.5"),
+    ("1e30 % 3", "1"), ("-1e30 % 3", "-2"), ("-(1e30 % 3)", "-1"), ("5 % 1e30", "5"),
+    ("(-6) % 3", "0"), ("-6 % 3", "0"), ("-(6 % 3)", "-0"),
     ("1 / 3", "0.3333333333333333"), ("0.1 + 0.2", "0.30000000000000004"), ("1e16 * 1", "1e+16"),
     ("([range(20)] + [20, 21]) - [range(20)]", "[20,21]"),
     ("[0, 1.0, 1e0, -0, 1.5, 2, null, true, false, \"a\", \"b\", [1], {\"k\":1}, 99, 100, 101] - ([range(18)] + [null, true, \"a\"])", "[1.5,false,\"b\",[1],{\"k\":1},99,100,101]"),
@@ -396,14 +393,19 @@ priv const ARITH_NULL: [(str, str); 37] = [
     ("([range(20)] + [1.5]) | contains([range(16)] + [1.5])", "true"), ("-(-3)", "3"), ("-(-3.5)", "3.5"),
     ("(-3 | length)", "3"), ("(-3.7 | length)", "3.7"), ("-(-7) % 3", "1"), ("-9223372036854775808 % -1", "0"),
     ("\"\" * 1e20", "\"\""), ("\"x\" * -1", "null"), ("\"x\" * 0", "\"\""), ("\"ab\" * 2", "\"abab\""),
+    // repeat_str guards huge float counts without fptosi overflow.
     ("\"\" * 1e30", "\"\""), ("\"a\" * 0.9", "\"\""), ("\"a\" * -1e30", "null"),
     // GitHub issue #241: * / % associate left to right.
     ("16/4/2", "2"), ("7 % 4 * 2", "6"), ("6 / 3 * 2", "4"), ("6 * 3 / 2", "9"), ("12 / 2 % 4", "2"),
     ("12 % 5 / 2", "1"), ("6 / -3 / 2", "-1"), ("6 * -3 / 2", "-9"), ("-6 / 3 * 2", "-4"), ("24 % 7 * 2", "6"),
 ]
-test "arithmetic, precedence, wide arrays and 2^53 boundary match jq" {
+test "arithmetic, remainder, precedence, wide arrays and 2^53 boundary match jq" {
     check_eval(ARITH)?
     check_null(ARITH_NULL)?
+    let nan_val: Value = .Number(std.json.Number { text: "NaN" })
+    let one_val: Value = .Number(std.json.Number { text: "1" })
+    assert value_mod(nan_val, one_val)? is .Number(std.json.Number { text: "+nan" })
+    assert value_mod(one_val, nan_val)? is .Number(std.json.Number { text: "+nan" })
 }
 
 /// Written numbers keep their digits; exponents follow decNumber's 999999999 cap and subnormal rounding.
@@ -654,7 +656,7 @@ test "as bindings, destructuring, reduce and foreach match jq" {
     check_null(BIND_NULL)?
 }
 
-priv const DEF: [(str, str); 19] = [
+priv const DEF: [(str, str); 20] = [
     ("def fact: if . <= 1 then 1 else . * ((. - 1) | fact) end; 5 | fact", "120"),
     ("def fact($$n): if $$n <= 1 then 1 else $$n * fact($$n - 1) end; 0 | fact(6)", "720"),
     ("def add($$x): . + $$x; 10 | add(1,2)", "11\n12"),
@@ -667,6 +669,7 @@ priv const DEF: [(str, str); 19] = [
     ("[1,2] | def arr: .; arr | length", "2"), ("def f: 1; def f(x): x + 10; [f, f(5)]", "[1,15]"),
     ("def f(x): x; def f: 1; [f, f(2)]", "[1,2]"), ("def f(x): x; def f: 1; f(2)", "2"),
     ("def first: 99; [first, first(10, 20)]", "[99,10]"), ("def first(x): x; first", "null"),
+    ("def f($$n): if $$n <= 0 then 0 else 1 + f($$n - 1) end; 0 | f(150)", "150"),
 ]
 test "def binds, recurses, resolves by arity and keeps lexical scope" { check_null(DEF)? }
 
@@ -682,6 +685,8 @@ test "infinite and runaway recursion stop as a typed fault" {
 test "recursion reaches jq's depths, then stops as a typed fault" {
     provide { std.os.Libc } {
         let stack_bytes = ensure_stack()
+        // 2048 calls of a bare (filter) parameter, 4096 of a value parameter, where the stack
+        // can grow; both stay well inside the budget the cap was computed from.
         if std.os.linux() {
             assert run_filter_deep("def f(n): if n <= 0 then 0 else f(n - 1) end; 0 | f(2000)", "null", true, stack_bytes)? == "0"
             assert run_filter_deep("def f($$n): if $$n <= 0 then 0 else f($$n - 1) end; 0 | f(3000)", "null", true, stack_bytes)? == "0"
@@ -815,7 +820,7 @@ priv const LVAL: [(str, str, str); 11] = [
     ("def at(k): .[k]; at(\"a\") = 7", "{\"a\":1,\"b\":2}", "{\"a\":7,\"b\":2}"),
     ("(.a as $$k | .[$$k]) = 9", "{\"a\":\"b\",\"b\":1}", "{\"a\":\"b\",\"b\":9}"),
     ("def x: .[1]; del(x)", "[1,2,3]", "[1,3]"),
-    // Optional path expressions (postfix ? and try/catch) keep valid paths and drop missing ones.
+    // Optional path expressions (postfix ? and try/catch) suppress path errors such as incompatible indexing while preserving paths already emitted.
     ("del((.a)?)", "{\"a\":1,\"b\":2}", "{\"b\":2}"),
     ("[path((.a)?)]", "1", "[]"), ("[path((.a.b)?,.c)]", "{\"a\":1,\"c\":2}", "[[\"c\"]]"),
     ("[path(try (.a, error(\"x\")) catch empty)]", "{}", "[[\"a\"]]"),
@@ -831,7 +836,7 @@ priv const FMT: [(str, str, str); 34] = [
     ("@html", "\"<a href=\\\"x\\\">&\\u0027</a>\"", "\"&lt;a href=&quot;x&quot;&gt;&amp;&apos;&lt;/a&gt;\""),
     ("@html", "1", "\"1\""), ("@html", "{\"a\":\"<\"}", "\"{&quot;a&quot;:&quot;&lt;&quot;}\""),
     ("@uri", "\"a b/c?d=e&f~g_.-*\\u00e9\"", "\"a%20b%2Fc%3Fd%3De%26f~g_.-%2A%C3%A9\""), ("@uri", "1", "\"1\""),
-    ("@uri", "\"a@b:$$&+,;=!*()\\u0027\"", "\"a%40b%3A%24%26%2B%2C%3B%3D%21%2A%28%29%27\""),
+    ("@uri", "\"a@b:$&+,;=!*()\\u0027\"", "\"a%40b%3A%24%26%2B%2C%3B%3D%21%2A%28%29%27\""),
     ("@csv", "[1,\"a b\",null,true,false]", "\"1,\\\"a b\\\",,true,false\""),
     ("@csv", "[\"a\\\"b\",\"c,d\",\"e\\nf\"]", "\"\\\"a\\\"\\\"b\\\",\\\"c,d\\\",\\\"e\\nf\\\"\""),
     ("@csv", "[]", "\"\""), ("@csv", "[1.50,1e100,-0,1.10,0.1]", "\"1.50,1E+100,-0,1.10,0.1\""),
@@ -948,16 +953,16 @@ test "regex flags, replacement streaming, match and capture match jq" { check_ev
 
 /// POSIX bracket classes follow Oniguruma's Unicode properties (so `é` is alpha in every locale) while negated and ASCII-only classes keep their contrast.
 priv const RE_ANCHOR: [(str, str, str); 36] = [
-    ("test(\"a$$\")", "\"a\\n\"", "true"), ("test(\"a$$\"; \"s\")", "\"a\\n\"", "true"),
-    ("test(\"a$$\"; \"m\")", "\"a\\n\"", "true"), ("test(\"a$$\")", "\"a\\nb\"", "false"),
-    ("test(\"^b\")", "\"a\\nb\"", "false"), ("test(\"(?m)a$$\")", "\"a\\nb\"", "true"),
-    ("test(\"a[$$]\")", "\"a\\n\"", "false"), ("test(\"a\\\\$$\")", "\"a\\n\"", "false"),
+    ("test(\"a$\")", "\"a\\n\"", "true"), ("test(\"a$\"; \"s\")", "\"a\\n\"", "true"),
+    ("test(\"a$\"; \"m\")", "\"a\\n\"", "true"), ("test(\"a$\")", "\"a\\nb\"", "false"),
+    ("test(\"^b\")", "\"a\\nb\"", "false"), ("test(\"(?m)a$\")", "\"a\\nb\"", "true"),
+    ("test(\"a[$]\")", "\"a\\n\"", "false"), ("test(\"a\\\\$\")", "\"a\\n\"", "false"),
     ("test(\"a\\\\z\")", "\"a\\n\"", "false"), ("test(\"a\\\\Z\")", "\"a\\n\"", "true"),
-    ("test(\"a$$\")", "\"a\\n\\n\"", "false"), ("test(\"a$$\")", "\"a\\r\\n\"", "false"),
-    ("test(\"^$$\")", "\"\\n\"", "true"),
-    ("match(\"a$$\")", "\"a\\n\"", "{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]}"),
-    ("[match(\"$$\"; \"g\")] | map(.offset)", "\"a\\n\"", "[1,2]"),
-    ("sub(\"a$$\"; \"X\")", "\"a\\n\"", "\"X\\n\""), ("gsub(\"$$\"; \"X\")", "\"a\\n\"", "\"aX\\nX\""),
+    ("test(\"a$\")", "\"a\\n\\n\"", "false"), ("test(\"a$\")", "\"a\\r\\n\"", "false"),
+    ("test(\"^$\")", "\"\\n\"", "true"),
+    ("match(\"a$\")", "\"a\\n\"", "{\"offset\":0,\"length\":1,\"string\":\"a\",\"captures\":[]}"),
+    ("[match(\"$\"; \"g\")] | map(.offset)", "\"a\\n\"", "[1,2]"),
+    ("sub(\"a$\"; \"X\")", "\"a\\n\"", "\"X\\n\""), ("gsub(\"$\"; \"X\")", "\"a\\n\"", "\"aX\\nX\""),
     ("test(\"^[[:alpha:]]+$\")", "\"é\"", "true"), ("test(\"^[[:alpha:]]+$\")", "\"Éñ日本\"", "true"),
     ("test(\"[[:alpha:]]\")", "\"é\"", "true"), ("test(\"a[[:alpha:]]\")", "\"aé\"", "true"),
     ("test(\"^[[:alnum:]]+$\")", "\"é1\"", "true"), ("test(\"^[[:lower:]]+$\")", "\"é\"", "true"),
@@ -1007,13 +1012,16 @@ priv const GEN: [(str, str, str); 39] = [
     ("[limit(0; repeat(1))]", "null", "[]"), ("[7,8,9] | [first(.[])]", "null", "[7]"),
     ("[first(repeat(1) | . + 1)]", "null", "[2]"), ("[first(1, (1/0))]", "null", "[1]"),
     // `isempty` shares the single-item sink cap and stops `repeat` after the first value.
-    ("[isempty(repeat(1))]", "null", "[false]"), ("[limit(2; def f: 1, f; f)]", "null", "[1,1]"),
+    ("[isempty(repeat(1))]", "null", "[false]"),
+    // A recursive def respects the sink limit instead of hitting the recursion limit.
+    ("[limit(2; def f: 1, f; f)]", "null", "[1,1]"),
     ("[limit(\"bad\";empty),skip({};empty)]", "null", "[]"), ("[limit(1e-400;0,1)]", "null", "[0]"),
     ("[limit(1.5;0,1,2),skip(1.5;0,1,2)]", "null", "[0,1,1,2]"),
     ("[limit(0;error(\"unused\")),limit(1;42,error(\"unused\"))]", "null", "[42]"),
     ("[limit((1,2);0,1,2)]", "null", "[0,0,1]"),
-    // `nth` stops reading the generator once its highest requested index is produced.
-    ("[nth((0.5,1.5);10,20,error(\"unused\"))]", "null", "[10,20]"), ("[nth(\"x\"; empty)]", "null", "[]"),
+    // Each `nth` selection stops reading the generator after its requested item.
+    ("[nth((0.5,1.5);10,20,error(\"unused\"))]", "null", "[10,20]"),
+    ("[nth(\"x\"; empty)]", "null", "[]"),
     ("try nth(\"x\"; 10) catch .", "null", "\"string (\\\"x\\\") and number (1) cannot be subtracted\""),
     ("try nth(-1; empty) catch .", "null", "\"nth doesn't support negative indices\""),
 ]
@@ -1033,7 +1041,7 @@ test "walk, limit, skip, nth, isempty, until, while and repeat match jq" {
 }
 
 /// Generators and `as` sources stream one value at a time into the sink so `limit` and `first` stop before later `repeat` or fault stages run.
-priv const LIMIT: [(str, str); 33] = [
+priv const LIMIT: [(str, str); 32] = [
     ("first([1,2,3])", "[1,2,3]"), ("first([1,2,3] | map(. + 1))", "[2,3,4]"),
     ("first(reduce (1,2,3) as $$x (0; .+$$x))", "6"), ("first({a: (1,2,3)})", "{\"a\":1}"),
     ("[limit(1; range(10) | select(. > 5))]", "[6]"), ("[limit(3; range(10) | select(. > 5))]", "[6,7,8]"),
@@ -1048,7 +1056,6 @@ priv const LIMIT: [(str, str); 33] = [
     ("[first([1,2] | combinations(2) | select(.[0] == 2))]", "[[2,1]]"), ("first([1/0]?, 2, (1/0))", "2"),
     ("first(try [1/0] catch repeat(1))", "1"), ("10 | range(.) | select(. > 5)", "6\n7\n8\n9"),
     ("def g: 1,2; g | select(. > 1)", "2"),
-    ("def f($$n): if $$n <= 0 then 0 else 1 + f($$n - 1) end; 0 | f(150)", "150"),
     ("def g: 1,2; 100 as $$y | [first(g | .+$$y)]", "[101]"),
     ("def apply(f): 10 as $$k | f | .+$$k; [first(apply((1,2)))]", "[11]"),
     ("def g: 1,2; def h: .+10; [first(g | h)]", "[11]"), ("[first(repeat(1) as $$x | $$x)]", "[1]"),
@@ -1157,8 +1164,11 @@ priv const FAULT_COMPILE: [(str, str); 35] = [
     (".[-]", "[10,20,30]"), (".[:-]", "[10,20,30]"), (".[1:-]", "[10,20,30]"), (".[foo]", "[10,20,30]"),
     ("{123:1}", "[10,20,30]"), ("{0:1}", "[10,20,30]"), ("(.a)?.b", "{\"a\":{\"b\":1}}"), (".[:]", "[1,2]"),
     (".[:]?", "[1,2]"), ("{,}", "null"), ("{\"a\":1,,}", "null"), (".5a", "null"), (".5e", "null"),
-    (".5.6", "null"), ("reduce (1,2) as $$x ($$x; .+$$x)", "null"),
-    ("foreach (1,2) as $$x ($$x; .+$$x)", "null"), ("$$nope", "null"),
+    (".5.6", "null"),
+    // An unbound `$x` in INIT is a compile error, never an out-of-bounds read at run time.
+    ("reduce (1,2) as $$x ($$x; .+$$x)", "null"),
+    ("foreach (1,2) as $$x ($$x; .+$$x)", "null"),
+    ("$$nope", "null"),
     ("reduce .[] as $$x (0; .+$$x", "null"), ("foreach .[] as (0; .)", "null"),
     ("try 1/0 catch .", "null"), (".a??.b", "1"), (".?.a", "1"), ("nosuch", "1"), (". ,", "1"),
 ]
@@ -1175,20 +1185,29 @@ priv const FAULT_RUNTIME: [(str, str); 92] = [
     ("contains(null)", "true"), ("contains(null)", "[]"), ("contains(null)", "{}"), ("5 % 0", "null"),
     ("5 % 0.5", "null"), ("(-5) % 0.5", "null"), ("[true, false] | add", "null"), ("[1, \"a\"] | add", "null"),
     ("contains(false)", "true"), ("contains(true)", "false"), ("true | inside(false)", "null"),
-    ("\"a\" * 1e30", "null"), ("\"a\" * (1e308 * 10)", "null"), ("tonumber", "\" 1e2 \""),
+    // repeat_str guards huge float counts without fptosi overflow.
+    ("\"a\" * 1e30", "null"), ("\"a\" * (1e308 * 10)", "null"),
+    ("tonumber", "\" 1e2 \""),
     ("tonumber", "\"+-1\""), ("tonumber", "\"-+1\""), ("-\"a\"", "null"), ("(false, true) and (1/0)", "null"),
     ("(true, false) or (1/0)", "null"), ("error(\"x\")", "null"), ("range(\"a\")", "null"),
     ("5 | .a = 1", "null"), ("[1] | .[] |= error(\"boom\")", "null"), ("5 | .[] |= (. + 1)", "null"),
     ("{\"a\":{\"b\":1}} | .a |= . + 1", "null"), (".a |= empty", "5"), (".a = 1", "5"), ("(1+1) = 2", "null"),
-    ("def f: 1+1; f = 2", "null"), ("def f: f; f = 1", "null"), (".a = 1", "[1,2]"), (".[-3] = 1", "[1,2]"),
+    ("def f: 1+1; f = 2", "null"),
+    // A recursive path def is a typed fault, never a native stack overflow.
+    ("def f: f; f = 1", "null"),
+    (".a = 1", "[1,2]"), (".[-3] = 1", "[1,2]"),
     ("1 = 2", "null"), ("del(.a.b)", "{\"a\":1}"), (".a[0] = 1", "{\"a\":{}}"), (".a |= .+1", "[1]"),
     (".[] = 1", "\"str\""), (".a *= \"x\"", "{\"a\":\"ab\"}"), ("@csv", "\"abc\""),
     ("1 as [$$a] | $$a", "null"), ("1 as {a: $$v} | $$v", "null"), (".[1:2] = 9", "[1,2,3]"),
     ("@tsv", "[[1],{\"a\":1}]"), ("@sh", "{\"a\":1}"), ("@base64d", "\"!!!\""), ("@base64d", "1"),
     ("@nope", "null"), ("1 //= 2", "null"), ("@base64d", "\"A\""), ("@base64d", "\"A===\""),
     ("@base64d", "\"e y J h\""), ("\"abc\" | sub(\"a\";\"b\";\"q\")", "null"), ("range(\"a\";3)", "null"),
-    ("limit(-1; 1)", "null"), ("[limit(null; 1,2,3)]", "null"), ("[repeat(1) | empty]", "null"),
-    ("[1] | combinations(100000) | length", "null"), ("[3,1,2] | group_by(.k)", "null"), ("try 1/0", "null"),
+    ("limit(-1; 1)", "null"), ("[limit(null; 1,2,3)]", "null"),
+    // Discarding every output hits the cap as a runtime error instead of an OOM.
+    ("[repeat(1) | empty]", "null"),
+    // `combinations` is bounded by depth: a huge `n` is a typed fault, never a stack overflow.
+    ("[1] | combinations(100000) | length", "null"),
+    ("[3,1,2] | group_by(.k)", "null"), ("try 1/0", "null"),
     (". / 0", "1"), (". % 0", "1"), (".[]", "1"), (".a", "\"s\""), ("path(try .a catch .)", "1"),
     ("limit(-1e-400;empty)", "null"), ("limit(nan;empty)", "null"), ("1 | .x == .x", "null"),
     ("(1/0 // 2) + 1", "null"), ("empty + (1/0 // 2)", "null"), ("(1/0 // 2) and empty", "null"),
@@ -1217,6 +1236,7 @@ test "parse faults and refusals match jq" {
 
 /// Partial stdout flushes before mid-stream faults; postfix ? and try do not swallow downstream errors.
 priv const CLI_ERRORS: [CliCase; 14] = [
+    // A recursive path def exits 5 with a typed fault, never a native stack overflow.
     CliCase { stdin: "1\n", flags: .Plain, filter: "def f: f; f = 1", rc: 5, out: "", err: .Contains("recursion limit") },
     CliCase { stdin: "", flags: .BundledNc, filter: "(1,error(\"x\")) // 2", rc: 5, out: "1\n", err: .Contains("x") },
     CliCase { stdin: "", flags: .BundledNc, filter: "(false,error(\"x\")) // 2", rc: 5, out: "", err: .Contains("x") },
