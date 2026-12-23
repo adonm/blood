@@ -256,22 +256,34 @@ pub fn obj_shard_glue_seal(g: ObjShardGlue) -> (blood.Hash, Vec<u8>) {
     (key, frame)
 }
 
-priv fn emit_read_fd_exact(raw_fd: i32, len: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+/// Initial reservation and per-iteration chunk cap for `emit_read_fd_exact` (16 MiB, matching
+/// `std.sys.Fs.read_regular_bounded`), so large `fstat` sizes grow incrementally as bytes arrive.
+priv const EMIT_READ_INIT_CAP: u64 = 16_777_216u64
+
+priv fn emit_read_fd_exact_capped(raw_fd: i32, len: u64, init_cap_limit: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if len >= std.sys.MAX_FILE_LEN || init_cap_limit == 0u64 { return .None }
     let want: u64 = len + 1u64
-    let b = std.bytes.Bytes.with_capacity(want)
+    let init_cap: u64 = if want < init_cap_limit { want } else { init_cap_limit }
+    let b = std.bytes.Bytes.with_capacity(init_cap)
     let off: u64 = 0u64
     loop {
         let rem: u64 = want - off
         if rem == 0u64 { return .None }
-        let got: u64 = try { b.read_at(raw_fd, off, rem)? } catch {
+        let step: u64 = if rem < init_cap_limit { rem } else { init_cap_limit }
+        let got: u64 = try { b.read_at(raw_fd, off, step)? } catch {
             std.os.Errno { .. } => return .None
         }
         if got == 0u64 { break }
+        if got > step { return .None }
         off = off + got
         if off > len { return .None }
     }
     if off != len { return .None }
-    Option.Some(Vec<u8> { items: std.bytes.Bytes.into_buf(move b) })
+    .Some(Vec<u8> { items: std.bytes.Bytes.into_buf(move b) })
+}
+
+priv fn emit_read_fd_exact(raw_fd: i32, len: u64) -> Option<Vec<u8>> needs { std.os.Libc } {
+    emit_read_fd_exact_capped(raw_fd, len, EMIT_READ_INIT_CAP)
 }
 
 /// Read at most `max` bytes from a regular file, never through a symlink: the receipt path is as

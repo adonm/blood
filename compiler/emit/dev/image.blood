@@ -85,12 +85,6 @@ priv fn dev_native_inputs(mut disk: blood.drive_core.Disk, opts: ConductBuildOpt
     }
     let plan_args = blood.drive_core.link_plan_args(inputs)
     if inputs.native_objs.len() > 0 || plan_args.len() > 0 {
-        // Reuse `prove_native_inputs` over all compiled/prebuilt `native_objs` (for canonical
-        // `LC_LINKER_OPTION` / autolink inspection and byte hashing even without explicit libs)
-        // plus `libs`, `lib_dirs`, `frameworks`, and `ld_flags`, without re-probing `c_sources`
-        // already compiled above. Fail closed (`proved: false`) when any input cannot be
-        // resolved or verified so `dev_image_for` declines instead of caching a provider keyed
-        // without full coverage.
         let link_spec = NativeLinkSpec { inputs: inputs.clone() }
         let .Some(proof) = prove_native_inputs(link_spec, .Dev, .Executable, opts.target, opts.objs_dir, opts.cc_path, cc, mut disk) else {
             return DevPackage { proved: false }

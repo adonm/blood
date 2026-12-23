@@ -188,8 +188,8 @@ pub struct DevNativePin {
 /// flag inputs could not be verified by `prove_native_inputs`, so arm64 dev image
 /// selection declines instead of caching a provider keyed without their bytes.
 pub struct DevPackage {
-    dependencies: Vec<u8> = []
-    args: Vec<str> = []
+    priv dependencies: Vec<u8> = []
+    priv args: Vec<str> = []
     priv proved: bool = true
     priv native_pin: Option<DevNativePin> = .None
 }

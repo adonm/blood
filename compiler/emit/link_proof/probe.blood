@@ -22,6 +22,7 @@ priv fn lp_probe_lib_file_inspect(
     mut win_crt_libs: Vec<str>,
     mut win_crt_seen: Set<str>,
     mut lib_cache: Map<str, LpCandidateRead>,
+    max_bytes: u64 = STD_ARCHIVE_FILE_MAX_BYTES,
 ) -> LpCandidateRead needs { std.os.Libc } {
     if lib_cache.get_cloned(path) is .Some(cached) { return cached }
     if disk.is_system() {
@@ -36,12 +37,13 @@ priv fn lp_probe_lib_file_inspect(
                 return .Uncertain
             }
         }
-        if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) {
+        let meta = std.sys.stat_meta(st)
+        if !(meta.kind is .File) || meta.len > max_bytes {
             lib_cache.insert(path.clone(), .Uncertain)
             return .Uncertain
         }
     }
-    let bytes = try { np_disk_read_regular(mut disk, path)? } catch {
+    let bytes = try { np_disk_read_regular_bounded(mut disk, path, max_bytes)? } catch {
         NotFound { .. } => {
             lib_cache.insert(path.clone(), .Absent)
             return .Absent
@@ -89,13 +91,13 @@ priv fn lp_hash_search_chain_inspect(
 ) -> bool needs { std.os.Libc } {
     let tag = ctx.tag
     let name = ctx.name
-    if name == "" { return false }
+    if name == "" || ctx.cands.len() == 0 { return false }
     native_field(mut m, "chain:$tag:$name")
     for di in 0..ctx.dirs.len() {
         let d = ctx.dirs[di]
         for ci in 0..ctx.cands.len() {
             let rel = ctx.cands[ci]
-            let cand = "$d/$rel"
+            let cand = blood.drive_core.path_join_sep(d, rel)
             match lp_probe_lib_file_inspect(
                 mut disk, cand, ctx.fmt,
                 mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen, mut ist.lib_cache,
@@ -106,11 +108,12 @@ priv fn lp_hash_search_chain_inspect(
                     // `Fw.tbd` over `Fw`) in the same search directory even outside an SDK.
                     // When the non-`.tbd` candidate hits, also probe and fingerprint its
                     // adjacent `.tbd` sibling so editing, adding, or removing either
-                    // invalidates, failing closed if the sibling is unreadable or malformed.
-                    if ctx.fmt is compiler.ObjFormat.MachO && !rel.ends_with(".tbd") && ci + 1u64 < ctx.cands.len() {
+                    // invalidates, failing closed if the sibling is unreadable or fails the
+                    // `.tbd` prefix check.
+                    if ctx.fmt is .MachO && !rel.ends_with(".tbd") && ci + 1u64 < ctx.cands.len() {
                         let sib_rel = ctx.cands[ci + 1u64]
                         if sib_rel.ends_with(".tbd") {
-                            let sib_cand = "$d/$sib_rel"
+                            let sib_cand = blood.drive_core.path_join_sep(d, sib_rel)
                             match lp_probe_lib_file_inspect(
                                 mut disk, sib_cand, ctx.fmt,
                                 mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen, mut ist.lib_cache,
@@ -224,17 +227,23 @@ priv fn lp_is_safe_pure_ld_flag(flag: str, wasm: bool) -> bool {
 
 /// Exact linker library filename candidates for `prove_native_inputs`: on Windows MSVC/`win_lld`,
 /// matches `win_lld.blood:530-534` (`["$l.lib"]` or `[l]` if ending in `.lib`, NEVER `lib$l.lib` / `lib$l.a`).
+/// On Apple, ld64 neither strips GNU ld's `-l:` prefix nor prefixes `-l*.o` (it looks up literal
+/// object names, including relative subpaths); reject both before GNU colon handling by returning
+/// `[]` so `lp_hash_search_chain_inspect` fails closed conservatively.
 priv fn lp_lib_cands(l: str, os: NativeLibOs) -> Vec<str> {
+    if os is .Apple && (l.starts_with(":") || l.ends_with(".o")) {
+        return []
+    }
     if l.starts_with(":") {
         return if l.len() > 1 { [l[1..l.len()].clone()] } else { [] }
     }
     match os {
-        NativeLibOs.Windows => if blood.drive_core.ascii_ends_with_ignore_case(l, ".lib") {
+        .Windows => if blood.drive_core.ascii_ends_with_ignore_case(l, ".lib") {
             [l.clone()]
         } else {
             ["$l.lib"]
         }
-        NativeLibOs.Apple | NativeLibOs.Elf => native_lib_cands(l, os)
+        .Apple | .Elf => native_lib_cands(l, os)
     }
 }
 

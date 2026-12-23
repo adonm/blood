@@ -1076,21 +1076,22 @@ test "dev_package fingerprints repeated and large native objects, invalidates in
         assert !dev_package(mut disk, ConductBuildOptions { link: NativeLinkSpec { inputs: blood.drive_core.LinkInputs { native_objs: [junk] } }, ..base }, .Test)?.proved
     }
 }
-priv fn di_dev_native_run(argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+
+priv fn dev_native_run(argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(argv)
     let res = std.sys.Process.run_status(cmd)?
     if res.status != .Code(0) {
-        fail std.sys.io(std.sys.IoKind.Invalid, "command failed (${res.status}): ${argv[0]}: ${res.stderr}")
+        fail std.sys.io(.Invalid, "command failed (${res.status}): ${argv[0]}: ${res.stderr}")
     }
 }
 
-priv fn di_build_static_answer(clang: str, dir: str, value: i32, out_lib: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn build_static_answer(clang: str, dir: str, value: i32, out_lib: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let src = "$dir/answer.c"
     let obj = "$dir/answer.o"
     std.sys.Fs.write(src, std.bytes.of_str("int answer(void) { return $value; }\n"))?
-    di_dev_native_run([clang.clone(), "-arch", "arm64", "-mmacosx-version-min=15.0", "-c", src, "-o", obj.clone()])?
+    dev_native_run([clang.clone(), "-arch", "arm64", "-mmacosx-version-min=15.0", "-c", src, "-o", obj.clone()])?
     let _ = try std.sys.Fs.remove(out_lib)
-    di_dev_native_run(["ar", "rcs", out_lib.clone(), obj])?
+    dev_native_run(["ar", "rcs", out_lib.clone(), obj])?
 }
 
 test "dev_native_inputs fingerprints libs in search order and fails closed when unprovable" {
@@ -1312,7 +1313,21 @@ test "dev_native_inputs fingerprints libs in search order and fails closed when 
         }
         assert !dev_native_inputs(mut disk, opts_obj_with_lib, .Test, cc)?.proved
 
-        // 9. Non-arm64 x64 and empty native specs stay empty and proved.
+        // Darwin -l*.o fails closed even with both literal and decoy archive present.
+        blood.drive_core.disk_replace(mut disk, "/lib/answer.o", lpt_macho64_obj(.None, b"lit"))?
+        blood.drive_core.disk_replace(mut disk, "/lib/libanswer.o.a", lpt_valid_ar_for(target, "decoy"))?
+        let opts_dot_o = ConductBuildOptions {
+            link: NativeLinkSpec { inputs: blood.drive_core.LinkInputs { lib_dirs: ["/lib"], libs: ["answer.o"] } },
+            ..base_opts.clone()
+        }
+        assert !dev_native_inputs(mut disk, opts_dot_o, .Test, cc)?.proved
+        let opts_colon_o = ConductBuildOptions {
+            link: NativeLinkSpec { inputs: blood.drive_core.LinkInputs { lib_dirs: ["/lib"], libs: [":answer.o"] } },
+            ..base_opts.clone()
+        }
+        assert !dev_native_inputs(mut disk, opts_colon_o, .Test, cc)?.proved
+
+        // 9. Non-arm64 x64 native specs stay empty and proved.
         let x64_pkg = dev_package(mut disk, ConductBuildOptions { dev_backend: .Some(.X64), link: opts_wl.link, ..base_opts }, .Test)?
         assert x64_pkg.proved && x64_pkg.args.len() == 0u64 && x64_pkg.dependencies.len() == 0u64
     }
@@ -1353,7 +1368,7 @@ test "dev_package invalidates arm64 provider on static library rebuild and decli
 
         // Build tiny static library returning 42, verify provider reuse when unchanged.
         let lib_path = "$native_dir/libanswer.a"
-        di_build_static_answer(clang, build_dir, 42i32, lib_path)?
+        build_static_answer(clang, build_dir, 42i32, lib_path)?
         let bytes42 = std.sys.Fs.read(lib_path)?
         let lib_opts = ConductBuildOptions {
             link: NativeLinkSpec { inputs: blood.drive_core.LinkInputs { lib_dirs: [native_dir.clone()], libs: ["answer"] } },
@@ -1388,7 +1403,7 @@ test "dev_package invalidates arm64 provider on static library rebuild and decli
         let autolink_src = "$build_dir/autolink.c"
         let autolink_obj = "$build_dir/autolink.o"
         std.sys.Fs.write(autolink_src, std.bytes.of_str("#pragma comment(lib, \"answer\")\nint auto_fn(void) { return 9; }\n"))?
-        di_dev_native_run([clang.clone(), "-arch", "arm64", "-mmacosx-version-min=15.0", "-fms-extensions", "-c", autolink_src, "-o", autolink_obj.clone()])?
+        dev_native_run([clang.clone(), "-arch", "arm64", "-mmacosx-version-min=15.0", "-fms-extensions", "-c", autolink_src, "-o", autolink_obj.clone()])?
         let autolink_opts = ConductBuildOptions {
             link: NativeLinkSpec { inputs: blood.drive_core.LinkInputs { native_objs: [autolink_obj.clone()] } },
             ..base_opts.clone()
@@ -1437,7 +1452,7 @@ test "dev_package invalidates arm64 provider on static library rebuild and decli
         assert idx42_warm.image.imports.rpath == idx42.image.imports.rpath
 
         // Rebuild the static library at the exact same path returning 41 -> new provider key and output.
-        di_build_static_answer(clang, build_dir, 41i32, lib_path)?
+        build_static_answer(clang, build_dir, 41i32, lib_path)?
         let bytes41 = std.sys.Fs.read(lib_path)?
         let pkg41 = dev_package(mut disk, lib_opts, .Test)?
         assert pkg41.proved && pkg41.dependencies != pkg42.dependencies
