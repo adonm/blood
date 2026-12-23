@@ -45,20 +45,31 @@ pub fn membership(assets: bool) -> blood_core.InputKey {
     blood_core.InputKey { subject: .Root(root), kind: .Membership }
 }
 
-priv fn leaf_definition_blobs(f: Forest, leaf: blood_core.ContentDigest) -> Option<Vec<blood_core.ContentDigest>> {
-    let raw = (try f.bytes(leaf)).ok() ?? return .None
-    let cells = blood_core.unpacked<Vec<Cell>>(raw) ?? return .None
+/// Decode every non-zero definition form blob digest from one resident `definitions` leaf,
+/// returning the exact [[Demand]] (missing leaf address vs damaged payload) on failure so the
+/// parallel worker path preserves failure fidelity.
+priv fn leaf_definition_blobs(f: Forest, leaf: blood_core.ContentDigest) -> std.Result<Vec<blood_core.ContentDigest>, Demand> {
+    let raw = match (try f.bytes(leaf)) {
+        .Ok(r) => r
+        .Err(d) => return .Err(d)
+    }
+    let cells = blood_core.unpacked<Vec<Cell>>(raw) ?? return .Err(damaged())
     let out: Vec<blood_core.ContentDigest> = Vec.with_capacity(cells.len())
     for cell in cells.view_of() {
-        let h = (try unpack<blood_core.ContentHash>(cell.value)).ok() ?? return .None
+        let h = match (try unpack<blood_core.ContentHash>(cell.value)) {
+            .Ok(v) => v
+            .Err(_) => return .Err(damaged())
+        }
         if !h.blob.is_zero() { out.push(h.blob) }
     }
-    .Some(move out)
+    .Ok(move out)
 }
 
-/// Collect every non-zero definition form blob digest directly from `s.image.definitions`
-/// without diffing `bindings`, unpacking `DefName` strings, or sorting `DefEntry` rows.
-fn Forest.definition_blobs(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.ContentDigest> fails { Demand } {
+/// Package-private helper collecting every non-zero definition form blob digest directly from
+/// `s.image.definitions` without diffing `bindings`, unpacking `DefName` strings, or sorting
+/// `DefEntry` rows. Expects all `definitions` tree leaves to be resident in `f` (any missing leaf
+/// surfaces its exact `Demand { address }`; malformed payloads surface `damaged()`).
+priv fn forest_definition_blobs(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.ContentDigest> fails { Demand } {
     let root = s.image.definitions
     if root.is_zero() { return [] }
     let level: Vec<blood_core.ContentDigest> = [root]
@@ -74,27 +85,31 @@ fn Forest.definition_blobs(f: Forest, s: blood_core.Snapshot) -> Vec<blood_core.
     }
     let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
     if width > 1u64 && level.len() >= 32u64 {
-        let parts: Vec<Option<Vec<blood_core.ContentDigest>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            std.tasks.par_map_dynamic(level.view_of(), 8u64, |leaf: blood_core.ContentDigest| -> Option<Vec<blood_core.ContentDigest>> {
-                leaf_definition_blobs(f, leaf)
-            })
+        let parts: Vec<std.Result<Vec<blood_core.ContentDigest>, Demand>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(level.view_of(), 8u64) { leaf => leaf_definition_blobs(f, leaf) }
         }
         let total = 0u64
         for part in parts.view_of() {
-            let .Some(vs) = part else { fail damaged() }
-            total += vs.len()
+            match part {
+                .Ok(vs) => { total += vs.len() }
+                .Err(d) => fail d
+            }
         }
         let blobs: Vec<blood_core.ContentDigest> = Vec.with_capacity(total)
         for part in move parts {
-            let .Some(vs) = move part else { fail damaged() }
-            blobs.append_move(move vs)
+            match move part {
+                .Ok(vs) => blobs.append_move(move vs)
+                .Err(d) => fail d
+            }
         }
         return move blobs
     }
     let blobs: Vec<blood_core.ContentDigest> = []
     for leaf in level.view_of() {
-        let .Some(vs) = leaf_definition_blobs(f, leaf) else { fail damaged() }
-        blobs.append_move(move vs)
+        match leaf_definition_blobs(f, leaf) {
+            .Ok(vs) => blobs.append_move(move vs)
+            .Err(d) => fail d
+        }
     }
     move blobs
 }
