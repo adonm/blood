@@ -16,7 +16,7 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 67_108_864u64
 /// headroom after accounting for other retained dictionaries (and, for delta batches, the
 /// existing dictionary's minimum retained bytes minus merge slack), so explicit all-valid
 /// bitmaps, trailing `Buffer.length` padding, or null-slot payload bytes count against that
-/// remaining headroom.
+/// remaining headroom, as do referenced inner dictionary copies inside nested dictionary values.
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 268_435_456u64
 
 /// Optional Arrow IPC body buffer compression codec (`BodyCompression`).
@@ -49,7 +49,7 @@ pub struct IpcReadOptions {
     /// the remaining dictionary/delta-work headroom after accounting for other retained
     /// dictionaries (and, for delta batches, the existing dictionary's minimum retained bytes
     /// minus merge slack), so explicit all-valid bitmaps, trailing `Buffer.length` padding, or
-    /// null-slot payload bytes count against that remaining headroom.
+    /// null-slot payload bytes count against that remaining headroom, as do referenced inner dictionary copies inside nested dictionary values.
     pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
 }
 
@@ -894,14 +894,22 @@ pub struct EmittedDict {
     pub len: u64
     pub value_type: DataType
     pub raw_bytes: std.bytes.Bytes
+    priv generation: u64 = 1u64
+    priv dep_gens: Vec<(i64, u64)> = []
 }
 
-priv struct PlannedDict {
+priv struct SeenDict {
     id: i64
     len: u64
     raw_bytes: std.bytes.Bytes
+    generation: u64
+}
+
+@derive(Copy)
+priv struct PlannedDict {
+    ref_idx: u64
+    seen_idx: u64
     existing_idx: Option<u64>
-    emitted_now: bool
 }
 
 priv fn serialize_dict_fingerprint(values: Array) -> std.bytes.Bytes fails { Error } {
@@ -917,222 +925,76 @@ priv fn serialize_dict_fingerprint(values: Array) -> std.bytes.Bytes fails { Err
     out
 }
 
-priv fn plan_container_dictionaries(
-    dt: DataType,
+priv fn with_array_at<R>(
     arr: Array,
-    mut next_auto_id: i64,
-    policy: DictionaryPolicy,
-    emitted: [EmittedDict],
-    mut batch_seen: Vec<EmittedDict>,
-    mut to_emit: Vec<PlannedDict>,
-    child_depth: u64
-) fails { Error } {
-    match (dt, arr) {
-        (.Struct { fields: cf }, .Struct(sa)) => {
-            for i in 0u64..sa.num_fields() {
-                plan_field_dictionaries(cf[i], sa.column(i), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, child_depth)?
-            }
-        }
-        (.List { item } | .LargeList { item }, .List(la)) => {
-            plan_field_dictionaries(item.view(), la.values(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, child_depth)?
-        }
-        (.FixedSizeList { item, .. }, .FixedSizeList(fl)) => {
-            plan_field_dictionaries(item.view(), fl.values(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, child_depth)?
-        }
-        _ => ()
+    path: [u64],
+    pos: u64,
+    visit: |Array| -> R from {}
+) -> R from {} fails { Error } {
+    if pos >= path.len() {
+        return visit(arr)
     }
-}
-
-/// Phase 1 (pure validation, zero writer mutation): verify intra-batch dictionary consistency
-/// and cross-batch replacement policy, queueing every dictionary that must be emitted.
-priv fn plan_field_dictionaries(
-    f: Field,
-    arr: Array,
-    mut next_auto_id: i64,
-    policy: DictionaryPolicy,
-    emitted: [EmittedDict],
-    mut batch_seen: Vec<EmittedDict>,
-    mut to_emit: Vec<PlannedDict>,
-    depth: u64
-) fails { Error } {
-    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
     match arr {
-        .Dictionary(da) => {
-            let .Dictionary { value_type, .. } = f.data_type else { fail Error.TypeMismatch }
-            if value_type.view() is .Dictionary { .. } { fail Error.UnsupportedType }
-            plan_container_dictionaries(value_type.view(), da.values(), mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
-            let did: i64 = match f.dict_id {
-                .Some(id) => id
-                .None => {
-                    let a: i64 = next_auto_id
-                    next_auto_id += 1i64
-                    a
-                }
-            }
-            let fp: std.bytes.Bytes = serialize_dict_fingerprint(da.values())?
-            let vlen: u64 = da.values().len()
-
-            // Intra-batch check: same dict_id within one RecordBatch must have identical values.
-            let seen_idx: Option<u64> = for j in 0u64..batch_seen.len() {
-                if batch_seen[j].id == did { break .Some(j) }
-            } else {
-                .None
-            }
-            if seen_idx is .Some(si) {
-                if batch_seen[si].value_type != value_type.view()
-                    || batch_seen[si].len != vlen
-                    || !batch_seen[si].raw_bytes.view_of().eq(fp.view_of()) {
-                    fail Error.InvalidBatch
-                }
-                return
-            }
-
-            // Cross-batch check against already-emitted dictionaries.
-            let existing_idx: Option<u64> = for j in 0u64..emitted.len() {
-                if emitted[j].id == did { break .Some(j) }
-            } else {
-                .None
-            }
-            let need_emit: bool = match existing_idx {
-                .None => true
-                .Some(idx) => {
-                    let same: bool = emitted[idx].value_type == value_type.view()
-                        && emitted[idx].len == vlen
-                        && emitted[idx].raw_bytes.view_of().eq(fp.view_of())
-                    if same {
-                        false
-                    } else if policy is .ForbidReplacement {
-                        fail Error.InvalidBatch
-                    } else {
-                        true
-                    }
-                }
-            }
-
-            if need_emit {
-                let fp_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fp.len())
-                fp_copy.push_bytes(fp.view_of())
-                batch_seen.push(EmittedDict {
-                    id: did,
-                    len: vlen,
-                    value_type: value_type.get(),
-                    raw_bytes: move fp_copy,
-                })
-                to_emit.push(PlannedDict {
-                    id: did,
-                    len: vlen,
-                    raw_bytes: move fp,
-                    existing_idx,
-                    emitted_now: false,
-                })
-            } else {
-                batch_seen.push(EmittedDict {
-                    id: did,
-                    len: vlen,
-                    value_type: value_type.get(),
-                    raw_bytes: move fp,
-                })
-            }
+        .Dictionary(da) => with_array_at<R>(da.values(), path, pos, visit)?
+        .List(la) => with_array_at<R>(la.values(), path, pos + 1u64, visit)?
+        .FixedSizeList(fl) => with_array_at<R>(fl.values(), path, pos + 1u64, visit)?
+        .Struct(sa) => {
+            let step: u64 = path[pos]
+            if step >= sa.num_fields() { fail Error.OutOfBounds }
+            with_array_at<R>(sa.column(step), path, pos + 1u64, visit)?
         }
-        _ => {
-            plan_container_dictionaries(f.data_type, arr, mut next_auto_id, policy, emitted, mut batch_seen, mut to_emit, depth + 1u64)?
-        }
+        _ => fail Error.TypeMismatch
     }
 }
 
-priv fn emit_planned_container_dictionaries(
-    dt: DataType,
-    arr: Array,
-    mut next_auto_id: i64,
-    mut out: std.bytes.Bytes,
-    options: IpcWriteOptions,
-    mut scratch: IpcCompressScratch,
-    mut dict_blocks: std.bytes.Bytes,
-    mut emitted: Vec<EmittedDict>,
-    mut to_emit: Vec<PlannedDict>,
-    child_depth: u64
-) fails { Error } {
-    match (dt, arr) {
-        (.Struct { fields: cf }, .Struct(sa)) => {
-            for i in 0u64..sa.num_fields() {
-                emit_planned_field_dictionaries(cf[i], sa.column(i), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, child_depth)?
-            }
-        }
-        (.List { item } | .LargeList { item }, .List(la)) => {
-            emit_planned_field_dictionaries(item.view(), la.values(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, child_depth)?
-        }
-        (.FixedSizeList { item, .. }, .FixedSizeList(fl)) => {
-            emit_planned_field_dictionaries(item.view(), fl.values(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, child_depth)?
-        }
-        _ => ()
+priv fn with_dict_values_at<R>(
+    batch: RecordBatch,
+    dict_paths: [u64],
+    dr: SchemaDictRef,
+    visit: |Array| -> R from {}
+) -> R from {} fails { Error } {
+    if dr.col_idx >= batch.num_columns() { fail Error.OutOfBounds }
+    if dr.path_start > dict_paths.len() || dr.path_len > dict_paths.len() - dr.path_start {
+        fail Error.OutOfBounds
     }
+    let path: [u64] = dict_paths[dr.path_start..dr.path_start + dr.path_len]
+    let res: Result<R, Error> = with_array_at<Result<R, Error>>(
+        batch.column(dr.col_idx),
+        path,
+        0u64,
+        |a: Array| -> Result<R, Error> {
+            match a {
+                .Dictionary(da) => .Ok(visit(da.values()))
+                _ => .Err(.TypeMismatch)
+            }
+        },
+    )?
+    res?
 }
 
-/// Phase 2 (commit): emit each planned dictionary once and update writer state.
-priv fn emit_planned_field_dictionaries(
-    f: Field,
-    arr: Array,
-    mut next_auto_id: i64,
-    mut out: std.bytes.Bytes,
-    options: IpcWriteOptions,
-    mut scratch: IpcCompressScratch,
-    mut dict_blocks: std.bytes.Bytes,
-    mut emitted: Vec<EmittedDict>,
-    mut to_emit: Vec<PlannedDict>,
-    depth: u64
-) fails { Error } {
-    if depth > MAX_NESTING_DEPTH { fail Error.DepthLimit }
-    match arr {
-        .Dictionary(da) => {
-            let .Dictionary { value_type, .. } = f.data_type else { fail Error.TypeMismatch }
-            if value_type.view() is .Dictionary { .. } { fail Error.UnsupportedType }
-            emit_planned_container_dictionaries(value_type.view(), da.values(), mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
-            let did: i64 = match f.dict_id {
-                .Some(id) => id
-                .None => {
-                    let a: i64 = next_auto_id
-                    next_auto_id += 1i64
-                    a
-                }
-            }
-            let plan_idx: Option<u64> = for j in 0u64..to_emit.len() {
-                if to_emit[j].id == did && !to_emit[j].emitted_now { break .Some(j) }
-            } else {
-                .None
-            }
-            if plan_idx is .Some(pi) {
-                let start_off: u64 = out.len()
-                let (meta_len, body_len): (u64, u64) = write_dictionary_message(mut out, did, da.values(), false, options, mut scratch)?
-                to_emit[pi].emitted_now = true
-                let fp_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(to_emit[pi].raw_bytes.len())
-                fp_copy.push_bytes(to_emit[pi].raw_bytes.view_of())
-                let entry: EmittedDict = EmittedDict {
-                    id: did,
-                    len: to_emit[pi].len,
-                    value_type: value_type.get(),
-                    raw_bytes: move fp_copy,
-                }
-                if to_emit[pi].existing_idx is .Some(eidx) {
-                    emitted[eidx] = move entry
-                } else {
-                    emitted.push(move entry)
-                }
-                dict_blocks.push_u64_le(start_off)
-                dict_blocks.push_u32_le(meta_len.to_u32())
-                dict_blocks.push_u32_le(0u32)
-                dict_blocks.push_u64_le(body_len)
-            }
-        }
-        _ => {
-            emit_planned_container_dictionaries(f.data_type, arr, mut next_auto_id, mut out, options, mut scratch, mut dict_blocks, mut emitted, mut to_emit, depth + 1u64)?
+priv fn dep_gens_match(
+    saved: [(i64, u64)],
+    dict_refs: [SchemaDictRef],
+    ref_gens: [u64],
+    desc_start: u64,
+    desc_end: u64
+) -> bool requires desc_start <= desc_end && desc_end <= dict_refs.len() && desc_end <= ref_gens.len() {
+    let count: u64 = desc_end - desc_start
+    if saved.len() != count { return false }
+    for j in 0u64..count {
+        let k: u64 = desc_start + j
+        if saved[j].0 != dict_refs[k].id || saved[j].1 != ref_gens[k] {
+            return false
         }
     }
+    true
 }
 
 /// Validate all dictionaries in `batch` before mutating writer state, then emit any needed
-/// `DictionaryBatch` messages according to `policy`.
-/// Rejects intra-batch conflicting dictionaries for the same ID under both policies,
-/// and rejects cross-batch dictionary replacement under `DictionaryPolicy.ForbidReplacement`.
+/// `DictionaryBatch` messages in post-order according to `policy`.
+/// Rejects intra-batch conflicting dictionaries and cross-batch `value_type` changes for the
+/// same ID under both policies, re-emits enclosing dictionaries when any nested dictionary
+/// changes, and rejects cross-batch dictionary replacement under `DictionaryPolicy.ForbidReplacement`.
 pub fn write_batch_dictionaries_with(
     mut out: std.bytes.Bytes,
     batch: RecordBatch,
@@ -1142,39 +1004,146 @@ pub fn write_batch_dictionaries_with(
     mut dict_blocks: std.bytes.Bytes,
     mut emitted: Vec<EmittedDict>
 ) fails { Error } {
-    let n: u64 = batch.num_columns()
-    let batch_seen: Vec<EmittedDict> = []
-    let to_emit: Vec<PlannedDict> = []
-    let next_auto_id: i64 = 0i64
-    for i in 0u64..n {
-        plan_field_dictionaries(
-            batch.schema().fields[i],
-            batch.column(i),
-            mut next_auto_id,
-            policy,
-            emitted.view_of(),
-            mut batch_seen,
-            mut to_emit,
-            0u64,
-        )?
+    let schema: view Schema = batch.schema()
+    let dict_index: SchemaDictIndex = collect_validated_schema_dicts(schema)?
+    let dict_paths: [u64] = dict_index.paths.view_of()
+    let dict_refs: [SchemaDictRef] = dict_index.refs.view_of()
+    if dict_refs.len() == 0u64 {
+        return
     }
+
+    // Phase 1 (pure validation, zero writer mutation): walk resolved post-order dictionaries once.
+    let batch_seen: Vec<SeenDict> = []
+    let to_emit: Vec<PlannedDict> = []
+    let ref_gens: Vec<u64> = Vec.with_capacity(dict_refs.len())
+    for i in 0u64..dict_refs.len() {
+        let dr: SchemaDictRef = dict_refs[i]
+        let did: i64 = dr.id
+        let fp_res: Result<(std.bytes.Bytes, u64), Error> = with_dict_values_at<Result<(std.bytes.Bytes, u64), Error>>(
+            batch,
+            dict_paths,
+            dr,
+            |vals: Array| -> Result<(std.bytes.Bytes, u64), Error> {
+                try { .Ok((serialize_dict_fingerprint(vals)?, vals.len())) } catch { e => .Err(e) }
+            },
+        )?
+        let (fp, vlen): (std.bytes.Bytes, u64) = fp_res?
+
+        // Intra-batch check: `collect_validated_schema_dicts` already ensured matching
+        // `value_type` and explicit descendant IDs for equal `did`, and descendants ran first.
+        let seen_idx: Option<u64> = for j in 0u64..batch_seen.len() {
+            if batch_seen[j].id == did { break .Some(j) }
+        } else {
+            .None
+        }
+        if seen_idx is .Some(si) {
+            if batch_seen[si].len != vlen || !batch_seen[si].raw_bytes.view_of().eq(fp.view_of()) {
+                fail Error.InvalidBatch
+            }
+            ref_gens.push(batch_seen[si].generation)
+            continue
+        }
+
+        // Cross-batch check against already-emitted dictionaries.
+        let existing_idx: Option<u64> = for j in 0u64..emitted.len() {
+            if emitted[j].id == did { break .Some(j) }
+        } else {
+            .None
+        }
+        let (need_emit, next_gen): (bool, u64) = match existing_idx {
+            .None => (true, 1u64)
+            .Some(idx) => {
+                let vt_eq: bool = with_dict_value_type_at<bool>(
+                    schema,
+                    dict_paths,
+                    dr,
+                    |vt: DataType| -> bool { emitted[idx].value_type == vt },
+                )?
+                if !vt_eq {
+                    fail Error.InvalidBatch
+                }
+                let same: bool = emitted[idx].len == vlen
+                    && emitted[idx].raw_bytes.view_of().eq(fp.view_of())
+                    && dep_gens_match(
+                        emitted[idx].dep_gens.view_of(),
+                        dict_refs,
+                        ref_gens.view_of(),
+                        dr.desc_start,
+                        i,
+                    )
+                if same {
+                    (false, emitted[idx].generation)
+                } else if policy is .ForbidReplacement {
+                    fail Error.InvalidBatch
+                } else {
+                    (true, checked_add_u64(emitted[idx].generation, 1u64)?)
+                }
+            }
+        }
+        let si: u64 = batch_seen.len()
+        batch_seen.push(SeenDict { id: did, len: vlen, raw_bytes: move fp, generation: next_gen })
+        ref_gens.push(next_gen)
+        if need_emit {
+            to_emit.push(PlannedDict { ref_idx: i, seen_idx: si, existing_idx })
+        }
+    }
+
     if to_emit.len() == 0u64 {
         return
     }
-    let emit_auto_id: i64 = 0i64
-    for i in 0u64..n {
-        emit_planned_field_dictionaries(
-            batch.schema().fields[i],
-            batch.column(i),
-            mut emit_auto_id,
-            mut out,
-            options,
-            mut scratch,
-            mut dict_blocks,
-            mut emitted,
-            mut to_emit,
-            0u64,
+
+    // Phase 2 (commit): consume the ordered plan directly without re-traversing the schema.
+    for pi in 0u64..to_emit.len() {
+        let plan: PlannedDict = to_emit[pi]
+        let dr: SchemaDictRef = dict_refs[plan.ref_idx]
+        let si: u64 = plan.seen_idx
+        let vt: DataType = with_dict_value_type_at<DataType>(
+            schema,
+            dict_paths,
+            dr,
+            |d: DataType| -> DataType { d.clone() },
         )?
+        let start_off: u64 = out.len()
+        let emit_res: Result<(u64, u64), Error> = with_dict_values_at<Result<(u64, u64), Error>>(
+            batch,
+            dict_paths,
+            dr,
+            |vals: Array| -> Result<(u64, u64), Error> {
+                try {
+                    .Ok(write_dictionary_message(mut out, dr.id, vals, false, options, mut scratch)?)
+                } catch { e => .Err(e) }
+            },
+        )?
+        let (meta_len, body_len): (u64, u64) = emit_res?
+        let fp_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(batch_seen[si].raw_bytes.len())
+        fp_copy.push_bytes(batch_seen[si].raw_bytes.view_of())
+        let dep_count: u64 = plan.ref_idx - dr.desc_start
+        let dep_gens: Vec<(i64, u64)> = if dep_count == 0u64 {
+            []
+        } else {
+            let dg: Vec<(i64, u64)> = Vec.with_capacity(dep_count)
+            for k in dr.desc_start..plan.ref_idx {
+                dg.push((dict_refs[k].id, ref_gens[k]))
+            }
+            move dg
+        }
+        let entry: EmittedDict = EmittedDict {
+            id: dr.id,
+            len: batch_seen[si].len,
+            value_type: move vt,
+            raw_bytes: move fp_copy,
+            generation: batch_seen[si].generation,
+            dep_gens: move dep_gens,
+        }
+        if plan.existing_idx is .Some(eidx) {
+            emitted[eidx] = move entry
+        } else {
+            emitted.push(move entry)
+        }
+        dict_blocks.push_u64_le(start_off)
+        dict_blocks.push_u32_le(meta_len.to_u32())
+        dict_blocks.push_u32_le(0u32)
+        dict_blocks.push_u64_le(body_len)
     }
 }
 
@@ -1597,6 +1566,7 @@ pub fn apply_dictionary_batch_ipc(
     mut scratch: IpcDecompressScratch,
     mut dicts: Vec<DictEntry>
 ) fails { Error } {
+    schema.validate()?
     let delta_work: u64 = 0u64
     apply_dictionary_batch_ipc_with(
         schema,
@@ -1814,18 +1784,22 @@ priv fn find_dict_value_type(fields: [Field], target_id: i64) -> Option<DataType
     find_dict_value_type_at(fields, target_id, 0u64)
 }
 
+priv fn find_dict_value_type_in_field(f: Field, target_id: i64, depth: u64) -> Option<DataType> {
+    if depth > MAX_NESTING_DEPTH { return .None }
+    if f.dict_id is .Some(did) {
+        if did == target_id {
+            if f.data_type is .Dictionary { value_type, .. } {
+                return .Some(value_type.get())
+            }
+        }
+    }
+    find_dict_value_type_in_dt(f.data_type, target_id, depth)
+}
+
 priv fn find_dict_value_type_at(fields: [Field], target_id: i64, depth: u64) -> Option<DataType> {
     if depth > MAX_NESTING_DEPTH { return .None }
     for i in 0u64..fields.len() {
-        let f: view Field = fields[i]
-        if f.dict_id is .Some(did) {
-            if did == target_id {
-                if f.data_type is .Dictionary { value_type, .. } {
-                    return .Some(value_type.get())
-                }
-            }
-        }
-        if find_dict_value_type_in_dt(f.data_type, target_id, depth) is .Some(dt) {
+        if find_dict_value_type_in_field(fields[i], target_id, depth) is .Some(dt) {
             return .Some(move dt)
         }
     }
@@ -1837,8 +1811,7 @@ priv fn find_dict_value_type_in_dt(dt: DataType, target_id: i64, depth: u64) -> 
     match dt {
         .Struct { fields: cf } => find_dict_value_type_at(cf.view_of(), target_id, depth + 1u64),
         .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
-            let single: [Field; 1] = [item.get()]
-            find_dict_value_type_at(single, target_id, depth + 1u64)
+            find_dict_value_type_in_field(item.view(), target_id, depth + 1u64)
         }
         .Dictionary { value_type, .. } => {
             find_dict_value_type_in_dt(value_type.view(), target_id, depth + 1u64)
