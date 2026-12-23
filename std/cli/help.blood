@@ -147,81 +147,101 @@ priv fn row_text(a: cli.Arg, level: cli.HelpLevel) -> str {
     "$body$meta"
 }
 
-priv fn spelling_claimed(claimed: Set<str>, tok: str) -> bool {
-    !claimed.is_empty() && claimed.contains(tok)
+/// Whether `tok` is a single-scalar single-dash short option (e.g. `-N`, not `--no-enc` or `-off`).
+priv fn is_short_unit_token(tok: str) -> bool {
+    let raw: [u8] = tok
+    raw.len() >= 2 && raw[0] == '-' && raw[1] != '-' && short_end(raw, 1u64) == raw.len()
 }
 
-/// Formats one flag name (or alias) keeping only the positive/negative spellings not in `claimed`.
-priv fn push_unclaimed_flag_name(mut out: Vec<str>, name: str, negatable: bool, claimed: Set<str>) {
+/// Formats one flag name (or alias) keeping only the positive/negative spellings resolved to `ai`
+/// on `path`.
+priv fn push_owned_flag_name(
+    mut out: Vec<str>,
+    s: cli.Spec,
+    path: Vec<u64>,
+    ai: u64,
+    name: str,
+    negatable: bool,
+) {
     if name.len() == 0 { return }
     if negatable && !name.starts_with("no-") {
-        let pos_free: bool = !spelling_claimed(claimed, "--$name")
-        let neg_free: bool = !spelling_claimed(claimed, "--no-$name")
-        if pos_free && neg_free {
+        let pos_owned: bool = arg_owns_token(s, path, ai, "--$name")
+        let neg_owned: bool = arg_owns_negate(s, path, ai, "--no-$name")
+        if pos_owned && neg_owned {
             out.push("--[no-]$name")
-        } else if pos_free {
+        } else if pos_owned {
             out.push("--$name")
-        } else if neg_free {
+        } else if neg_owned {
             out.push("--no-$name")
         }
-    } else if !spelling_claimed(claimed, "--$name") {
+    } else if arg_owns_token(s, path, ai, "--$name") {
         out.push("--$name")
     }
 }
 
-/// How `a` is written in a help row (`-d, --depth <DEPTH>`, `-v, --[no-]verbose`, `    --long`,
-/// or `<PATH>`), omitting any direct spelling in `direct_claimed` and falling back to unclaimed
-/// `opts.negate` spellings not in `negate_claimed` when every direct spelling was claimed.
-priv fn row_left_claimed(a: cli.Arg, direct_claimed: Set<str>, negate_claimed: Set<str>) -> str {
+/// How argument `ai` is written in a help row (`-d, --depth <DEPTH>`, `-v, --[no-]verbose`,
+/// `    --long`, or `<PATH>`), keeping only spellings that `scan.blood` resolves to `ai` on
+/// `path`, or `.None` when every spelling is shadowed or claimed by a built-in/subcommand.
+priv fn effective_row_left(s: cli.Spec, path: Vec<u64>, ai: u64) -> Option<str> {
+    let a = s.args[ai]
     let (short, longs, suffix): (Option<str>, Vec<str>, str) = match a.form {
-        .Positional => return display(a),
+        .Positional => return .Some(display(a)),
         .Flag { short, long, negatable, aliases } => {
             let ls: Vec<str> = []
-            push_unclaimed_flag_name(mut ls, long, negatable, direct_claimed)
+            push_owned_flag_name(mut ls, s, path, ai, long, negatable)
             for al in aliases {
                 if al.len() == 0 { continue }
                 if cli.internal.is_exact_alias(al) {
-                    if !spelling_claimed(direct_claimed, al) { ls.push(al.clone()) }
+                    if arg_owns_token(s, path, ai, al) { ls.push(al.clone()) }
                 } else {
-                    push_unclaimed_flag_name(mut ls, al, negatable, direct_claimed)
+                    push_owned_flag_name(mut ls, s, path, ai, al, negatable)
                 }
             }
             (short.clone(), ls, "")
         },
         .Option { short, long, aliases, arity, .. } => {
             let ls: Vec<str> = []
-            if long.len() > 0 && !spelling_claimed(direct_claimed, "--$long") { ls.push("--$long") }
+            if long.len() > 0 && arg_owns_token(s, path, ai, "--$long") { ls.push("--$long") }
             for al in aliases {
                 if al.len() == 0 { continue }
                 let tok: str = if cli.internal.is_exact_alias(al) { al.clone() } else { "--$al" }
-                if !spelling_claimed(direct_claimed, tok) { ls.push(move tok) }
+                if arg_owns_token(s, path, ai, tok) { ls.push(move tok) }
             }
             (short.clone(), ls, " ${option_metavars(a, arity)}")
         },
     }
     let short_kept: str = match short {
-        .Some(v) => if v.len() > 0 && !spelling_claimed(direct_claimed, "-$v") { v } else { "" },
+        .Some(v) => if v.len() > 0 && arg_owns_token(s, path, ai, "-$v") { v } else { "" },
         .None => "",
     }
     if short_kept.len() > 0 && !longs.is_empty() {
-        "-$short_kept, ${std.text.join(longs, ", ")}$suffix"
+        .Some("-$short_kept, ${std.text.join(longs, ", ")}$suffix")
     } else if short_kept.len() > 0 {
-        "-$short_kept$suffix"
+        .Some("-$short_kept$suffix")
     } else if !longs.is_empty() {
-        "    ${std.text.join(longs, ", ")}$suffix"
+        .Some("    ${std.text.join(longs, ", ")}$suffix")
     } else {
-        let negs: Vec<str> = []
+        let short_negs: Vec<str> = []
+        let long_negs: Vec<str> = []
         for neg in a.opts.negate {
-            if neg.len() > 0 && !spelling_claimed(negate_claimed, neg) { negs.push(neg.clone()) }
+            if neg.len() > 0 && arg_owns_negate(s, path, ai, neg) {
+                if is_short_unit_token(neg) {
+                    short_negs.push(neg.clone())
+                } else {
+                    long_negs.push(neg.clone())
+                }
+            }
         }
-        "    ${std.text.join(negs, ", ")}"
+        if !short_negs.is_empty() && !long_negs.is_empty() {
+            .Some("${std.text.join(short_negs, ", ")}, ${std.text.join(long_negs, ", ")}")
+        } else if !short_negs.is_empty() {
+            .Some(std.text.join(short_negs, ", "))
+        } else if !long_negs.is_empty() {
+            .Some("    ${std.text.join(long_negs, ", ")}")
+        } else {
+            .None
+        }
     }
-}
-
-/// Unfiltered [[row_left_claimed]] for a row with no higher-priority claim overlap.
-priv fn row_left(a: cli.Arg) -> str {
-    let empty: Set<str> = Set.new()
-    row_left_claimed(a, empty, empty)
 }
 
 /// Whether `a` is an option or flag rather than a positional.
@@ -292,7 +312,7 @@ priv fn usage_block(s: cli.Spec, cmd: cli.CmdId) -> str {
             first = false
         }
     } else {
-        out.push(usage(s, at_cmd(base)))
+        out.push(usage(s, cmd))
         out.push("\n")
     }
     out
@@ -323,119 +343,6 @@ priv fn has_hidden_cmd(s: cli.Spec, base: u64) -> bool {
     }
 }
 
-/// Whether `base` (or any unshadowed row on `own_chain`) has a row (argument or child command)
-/// that `level` withholds.
-priv fn has_more(
-    s: cli.Spec,
-    base: u64,
-    own_chain: Vec<u64>,
-    shadowed: Set<u64>,
-    level: cli.HelpLevel,
-) -> bool {
-    if level is cli.HelpLevel.All { return false }
-    if has_hidden_cmd(s, base) {
-        return true
-    }
-    for ai in 0..s.args.len() {
-        let a = s.args[ai]
-        if own_chain.contains(a.cmd) && !shadowed.contains(ai) && !row_visible(a, level) {
-            return true
-        }
-    }
-    false
-}
-
-/// Appends every direct argv spelling of named option `a` (long, short, non-empty aliases, and
-/// generated `--no-*` negations) into `out`. Explicit `opts.negate` spellings are collected
-/// separately by [[push_negate_spellings]] because [[lookup_long]] resolves direct options across
-/// all scopes before falling back to `opts.negate`.
-priv fn push_direct_spellings(a: cli.Arg, mut out: Vec<str>) {
-    match a.form {
-        .Positional => return,
-        .Flag { short, long, negatable, aliases } => {
-            if long.len() > 0 { out.push("--$long") }
-            if short is .Some(v) && v.len() > 0 { out.push("-$v") }
-            for al in aliases {
-                if al.len() == 0 { continue }
-                if cli.internal.is_exact_alias(al) { out.push(al.clone()) } else { out.push("--$al") }
-            }
-            if negatable {
-                if long.len() > 0 && !long.starts_with("no-") { out.push("--no-$long") }
-                for al in aliases {
-                    if al.len() > 0 && !cli.internal.is_exact_alias(al) && !al.starts_with("no-") {
-                        out.push("--no-$al")
-                    }
-                }
-            }
-        },
-        .Option { short, long, aliases, .. } => {
-            if long.len() > 0 { out.push("--$long") }
-            if short is .Some(v) && v.len() > 0 { out.push("-$v") }
-            for al in aliases {
-                if al.len() == 0 { continue }
-                if cli.internal.is_exact_alias(al) { out.push(al.clone()) } else { out.push("--$al") }
-            }
-        },
-    }
-}
-
-/// Appends every non-empty explicit `opts.negate` spelling of `a` into `out`.
-priv fn push_negate_spellings(a: cli.Arg, mut out: Vec<str>) {
-    if !is_named(a) { return }
-    for neg in a.opts.negate {
-        if neg.len() > 0 { out.push(neg.clone()) }
-    }
-}
-
-/// Seeds `(direct_claimed, negate_claimed)` at `base`: `direct_claimed` holds `base`'s direct
-/// spellings only, while `negate_claimed` holds every direct spelling across [[cmd_option_scopes]]
-/// plus `base`'s own `opts.negate` spellings so explicit `negate:` can never hide a direct
-/// option on another scope while any active direct option still blocks a lower-tier `negate:`.
-priv fn initial_claims(s: cli.Spec, base: u64) -> (Set<str>, Set<str>) {
-    let scopes: Vec<u64> = cmd_option_scopes(s, base)
-    let direct_claimed: Set<str> = Set.new()
-    let negate_claimed: Set<str> = Set.new()
-    let scratch: Vec<str> = []
-    for a in s.args {
-        if !scopes.contains(a.cmd) { continue }
-        scratch.clear()
-        push_direct_spellings(a, mut scratch)
-        for tok in scratch {
-            let _ = negate_claimed.insert(tok.clone())
-            if a.cmd == base { let _ = direct_claimed.insert(tok.clone()) }
-        }
-        if a.cmd == base {
-            scratch.clear()
-            push_negate_spellings(a, mut scratch)
-            for tok in scratch { let _ = negate_claimed.insert(tok.clone()) }
-        }
-    }
-    (direct_claimed, negate_claimed)
-}
-
-/// Whether every reachable spelling of named option `a` is already claimed (`direct_out` checked
-/// against `direct_claimed`, `neg_out` checked against `negate_claimed`).
-priv fn all_spellings_claimed(
-    a: cli.Arg,
-    direct_claimed: Set<str>,
-    negate_claimed: Set<str>,
-    mut direct_out: Vec<str>,
-    mut neg_out: Vec<str>,
-) -> bool {
-    direct_out.clear()
-    neg_out.clear()
-    push_direct_spellings(a, mut direct_out)
-    push_negate_spellings(a, mut neg_out)
-    if direct_out.is_empty() && neg_out.is_empty() { return false }
-    for tok in direct_out {
-        if !direct_claimed.contains(tok) { return false }
-    }
-    for tok in neg_out {
-        if !negate_claimed.contains(tok) { return false }
-    }
-    true
-}
-
 /// Whether an option `name` answering to `kind` (including an exact-token alias) is declared on
 /// any command scope active at `base` ([[cmd_option_scopes]]): shared by builtin help rows,
 /// error hints, and completions, matching the scopes the parser searches.
@@ -450,10 +357,10 @@ priv fn declared_above(s: cli.Spec, base: u64, name: str, kind: OptKind) -> bool
 
 /// The clap rows a command gets for free: `-h, --help` (each half omitted when the command or an
 /// ancestor already spells it) and, on a versioned root, `-V, --version`.
-priv fn builtin_rows(s: cli.Spec, base: u64) -> Vec<Row> {
+priv fn builtin_rows(s: cli.Spec, base: u64, entered: u64) -> Vec<Row> {
     let rows: Vec<Row> = []
-    let has_h_short: bool = declared_above(s, base, "h", OptKind.Short)
-    let has_h_long: bool = declared_above(s, base, "help", OptKind.Long)
+    let has_h_short: bool = declared_above(s, entered, "h", OptKind.Short)
+    let has_h_long: bool = declared_above(s, entered, "help", OptKind.Long)
     if !has_h_short && !has_h_long {
         rows.push(Row { left: "-h, --help", text: "Print help" })
     } else if !has_h_long {
@@ -462,8 +369,8 @@ priv fn builtin_rows(s: cli.Spec, base: u64) -> Vec<Row> {
         rows.push(Row { left: "-h", text: "Print help" })
     }
     if s.version.len > 0 && base == 0 {
-        let has_v_short: bool = declared_above(s, base, "V", OptKind.Short)
-        let has_v_long: bool = declared_above(s, base, "version", OptKind.Long)
+        let has_v_short: bool = declared_above(s, entered, "V", OptKind.Short)
+        let has_v_long: bool = declared_above(s, entered, "version", OptKind.Long)
         if !has_v_short && !has_v_long {
             rows.push(Row { left: "-V, --version", text: "Print version" })
         } else if !has_v_long {
@@ -475,17 +382,18 @@ priv fn builtin_rows(s: cli.Spec, base: u64) -> Vec<Row> {
     rows
 }
 
-/// `base`'s own arguments (and unshadowed arguments of its `default_child` chain `own_chain`),
-/// grouped into the sections its arguments name (in declaration order), then the unnamed
-/// positionals under `Arguments` and the unnamed options under `Options`.
+/// `base`'s own arguments (and those of its `default_child` chain `own_chain`) whose spellings
+/// resolve back to them on `path`, grouped into named sections (in declaration order), then
+/// unnamed positionals under `Arguments` and unnamed options under `Options`.
 priv fn arg_sections(
     mut out: str,
     s: cli.Spec,
     base: u64,
+    entered: u64,
     own_chain: Vec<u64>,
-    shadowed: Set<u64>,
-    left_overrides: Map<u64, str>,
+    path: Vec<u64>,
     level: cli.HelpLevel,
+    mut has_more_own: bool,
 ) {
     let sec_idx: Map<str, u64> = Map.new()
     let buckets: Vec<Vec<Row>> = []
@@ -494,7 +402,8 @@ priv fn arg_sections(
     let opts: Vec<Row> = []
     for ai in 0..s.args.len() {
         let a = s.args[ai]
-        if !own_chain.contains(a.cmd) || shadowed.contains(ai) { continue }
+        if !own_chain.contains(a.cmd) { continue }
+        let Some(left) = effective_row_left(s, path, ai) else { continue }
         // Register named sections before visibility filtering so section ordering stays identical
         // across HelpLevel::Short/Long/All.
         if a.section.len > 0 {
@@ -509,37 +418,38 @@ priv fn arg_sections(
                 },
             }
             if row_visible(a, level) {
-                buckets[bi].push(Row { left: left_overrides.get_cloned(ai) ?? row_left(a), text: row_text(a, level) })
+                buckets[bi].push(Row { left, text: row_text(a, level) })
+            } else {
+                has_more_own = true
             }
         } else if row_visible(a, level) {
-            let row = Row { left: left_overrides.get_cloned(ai) ?? row_left(a), text: row_text(a, level) }
+            let row = Row { left, text: row_text(a, level) }
             if is_named(a) {
                 opts.push(move row)
             } else {
                 pos.push(move row)
             }
+        } else {
+            has_more_own = true
         }
     }
     for entry in order {
         render_section(mut out, entry.0, buckets[entry.1], s.wrap)
     }
-    for r in builtin_rows(s, base) {
+    for r in builtin_rows(s, base, entered) {
         opts.push(r.clone())
     }
     render_section(mut out, "Arguments", pos, s.wrap)
     render_section(mut out, "Options", opts, s.wrap)
 }
 
-/// Every option declared by a strict ancestor of `base` (via [[cmd_ancestors]]), rendered
-/// root-first under `Global Options:`. Follows [[cmd_option_scopes]] (and [[lookup_in_scopes]]'s
-/// zero-allocation walk in `scan.blood`): `direct_claimed` and `negate_claimed` track higher-
-/// priority claims across `base` and closer ancestors so lower-priority `default_child` options
-/// and explicit `opts.negate` spellings never hide a winning direct ancestor option.
+/// Every option declared by a strict ancestor of `base` (via [[cmd_ancestors]]) that still owns
+/// at least one reachable spelling on `path` (via [[effective_row_left]]), rendered root-first
+/// under `Global Options:`.
 priv fn global_rows(
     s: cli.Spec,
     base: u64,
-    mut direct_claimed: Set<str>,
-    mut negate_claimed: Set<str>,
+    path: Vec<u64>,
     level: cli.HelpLevel,
     mut has_more_global: bool,
 ) -> Vec<Row> {
@@ -548,88 +458,28 @@ priv fn global_rows(
     if ancestors.is_empty() { return rows }
     let n_anc: u64 = ancestors.len()
     let anc_bucket: Map<u64, u64> = Map.new()
-    let buckets: Vec<Vec<u64>> = Vec.with_capacity(n_anc)
+    let buckets: Vec<Vec<Row>> = Vec.with_capacity(n_anc)
     for k in 0..n_anc {
         anc_bucket.insert(ancestors[n_anc - 1 - k], k)
         buckets.push([])
     }
     for ai in 0..s.args.len() {
-        if anc_bucket.get_cloned(s.args[ai].cmd) is .Some(k) {
-            buckets[k].push(ai)
-        }
-    }
-    let direct_scratch: Vec<str> = []
-    let neg_scratch: Vec<str> = []
-    let seen_direct: Vec<str> = []
-    let seen_neg: Vec<str> = []
-    let bucket_rows: Vec<Vec<Row>> = Vec.with_capacity(n_anc)
-    for _ in 0..n_anc { bucket_rows.push([]) }
-    for step in 0..n_anc {
-        let k: u64 = n_anc - 1 - step
-        seen_direct.clear()
-        seen_neg.clear()
-        for ai in buckets[k] {
-            let a = s.args[ai]
-            if is_named(a) {
-                if !all_spellings_claimed(a, direct_claimed, negate_claimed, mut direct_scratch, mut neg_scratch) {
-                    if row_visible(a, level) {
-                        bucket_rows[k].push(Row {
-                            left: row_left_claimed(a, direct_claimed, negate_claimed),
-                            text: row_text(a, level),
-                        })
-                    } else {
-                        has_more_global = true
-                    }
+        let a = s.args[ai]
+        if !is_named(a) { continue }
+        if anc_bucket.get_cloned(a.cmd) is .Some(k) {
+            if effective_row_left(s, path, ai) is .Some(left) {
+                if row_visible(a, level) {
+                    buckets[k].push(Row { left, text: row_text(a, level) })
+                } else {
+                    has_more_global = true
                 }
-                for tok in direct_scratch { seen_direct.push(tok.clone()) }
-                for tok in neg_scratch { seen_neg.push(tok.clone()) }
             }
         }
-        for tok in seen_direct { let _ = direct_claimed.insert(tok.clone()) }
-        for tok in seen_neg { let _ = negate_claimed.insert(tok.clone()) }
     }
     for k in 0..n_anc {
-        for r in bucket_rows[k] { rows.push(Row { left: r.left.clone(), text: r.text.clone() }) }
+        for r in buckets[k] { rows.push(Row { left: r.left.clone(), text: r.text.clone() }) }
     }
     rows
-}
-
-/// Argument indices on strict `default_child` scopes (`own_chain[1..]`) whose spellings are all
-/// claimed by a higher-priority scope (`base`, a strict ancestor, or an outer `default_child`).
-/// Unshadowed rows on `own_chain[1..]` record their claim-filtered left column in `left_overrides`.
-priv fn shadowed_default_args(
-    s: cli.Spec,
-    own_chain: Vec<u64>,
-    mut direct_claimed: Set<str>,
-    mut negate_claimed: Set<str>,
-    mut left_overrides: Map<u64, str>,
-) -> Set<u64> {
-    let shadowed: Set<u64> = Set.new()
-    if own_chain.len() <= 1 { return shadowed }
-    let direct_scratch: Vec<str> = []
-    let neg_scratch: Vec<str> = []
-    let seen_direct: Vec<str> = []
-    let seen_neg: Vec<str> = []
-    for ci in 1..own_chain.len() {
-        let scope: u64 = own_chain[ci]
-        seen_direct.clear()
-        seen_neg.clear()
-        for ai in 0..s.args.len() {
-            let a = s.args[ai]
-            if a.cmd == scope && is_named(a) {
-                if all_spellings_claimed(a, direct_claimed, negate_claimed, mut direct_scratch, mut neg_scratch) {
-                    let _ = shadowed.insert(ai)
-                } else {
-                    left_overrides.insert(ai, row_left_claimed(a, direct_claimed, negate_claimed))
-                }
-                for tok in direct_scratch { seen_direct.push(tok.clone()) }
-                for tok in neg_scratch { seen_neg.push(tok.clone()) }
-            }
-        }
-        for tok in seen_direct { let _ = direct_claimed.insert(tok.clone()) }
-        for tok in seen_neg { let _ = negate_claimed.insert(tok.clone()) }
-    }
-    shadowed
 }
 
 /// First non-empty about text along `own_chain`.
@@ -646,8 +496,10 @@ priv fn cmd_about(s: cli.Spec, own_chain: Vec<u64>) -> str {
 /// the ancestor options under `Global Options:`, the after-help text, and the tip naming the tier
 /// that holds what this one leaves out.
 pub fn help(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel) -> str {
-    let base: u64 = visible_cmd(s, cmd.id.to_u64())
+    let entered: u64 = cmd.id.to_u64()
+    let base: u64 = visible_cmd(s, entered)
     let own_chain: Vec<u64> = cmd_default_chain(s, base)
+    let path: Vec<u64> = cmd_path_ids(s, entered)
     let out: str = ""
     let about: str = cmd_about(s, own_chain)
     let shown_about: str = if level is cli.HelpLevel.Short { first_paragraph(about) } else { about }
@@ -658,12 +510,10 @@ pub fn help(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel) -> str {
     out.push(usage_block(s, cmd))
     let cmds: Vec<Row> = command_rows(s, base, level)
     render_section(mut out, "Commands", cmds, s.wrap)
-    let (direct_claimed, negate_claimed): (Set<str>, Set<str>) = initial_claims(s, base)
+    let more_own: bool = false
+    arg_sections(mut out, s, base, entered, own_chain, path, level, mut more_own)
     let more_global: bool = false
-    let globals: Vec<Row> = global_rows(s, base, mut direct_claimed, mut negate_claimed, level, mut more_global)
-    let left_overrides: Map<u64, str> = Map.new()
-    let shadowed: Set<u64> = shadowed_default_args(s, own_chain, mut direct_claimed, mut negate_claimed, mut left_overrides)
-    arg_sections(mut out, s, base, own_chain, shadowed, left_overrides, level)
+    let globals: Vec<Row> = global_rows(s, base, path, level, mut more_global)
     render_section(mut out, "Global Options", globals, s.wrap)
     if s.after_help.len > 0 && base == 0 {
         // Printed verbatim: after-help is example text a program preformatted (indented shell
@@ -674,7 +524,7 @@ pub fn help(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel) -> str {
             out.push("\n")
         }
     }
-    if more_global || has_more(s, base, own_chain, shadowed, level) {
+    if more_global || more_own || (!(level is cli.HelpLevel.All) && has_hidden_cmd(s, base)) {
         out.push("\n")
         if level is cli.HelpLevel.Short {
             out.push("Run '${cmd_path(s, base)} --help' for the full reference.\n")

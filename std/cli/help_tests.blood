@@ -451,8 +451,8 @@ test "subcommand help matches parser across default actions, nested subcommands,
     assert !leaf_long.contains("--def0-flag") && !leaf_long.contains("--def1-flag")
     assert !leaf_all.contains("--def0-secret")
     let rb: [u8] = leaf_long
-    let p_root: u64 = std.bytes.find(rb, 0u64, rb.len(), b"--root-flag")
-    let p_mid: u64 = std.bytes.find(rb, 0u64, rb.len(), b"--mid-flag")
+    let p_root: u64 = std.bytes.find(rb, 0, rb.len(), b"--root-flag")
+    let p_mid: u64 = std.bytes.find(rb, 0, rb.len(), b"--mid-flag")
     assert p_root < p_mid
     assert accepts_argv(s, ["mid", "leaf", "--root-flag", "--mid-flag", "--leaf-flag", "--def2-flag"])
     assert !accepts_argv(s, ["mid", "leaf", "--def0-flag"])
@@ -495,7 +495,7 @@ test "ancestor option outranks child default_sub option in both help and parser"
     assert child_h.contains("Global Options:")
     assert child_h.contains("--mode <VALUE>") && child_h.contains("Root mode value.")
     assert !child_h.contains("Default bool mode.")
-    assert count_substr(child_h, "--mode") == 1u64
+    assert count_substr(child_h, "--mode") == 1
 
     // Partial overlap: root `--mode <VALUE>` + default_sub `-m, --mode` keeps only `-m` on
     // the default row and never re-advertises `--mode` as both boolean and `<VALUE>`.
@@ -515,7 +515,7 @@ test "ancestor option outranks child default_sub option in both help and parser"
     assert part_h.contains("  -m  ") && part_h.contains("Short default mode.")
     assert !part_h.contains("-m, --mode")
     assert part_h.contains("--mode <VALUE>") && part_h.contains("Root mode value.")
-    assert count_substr(part_h, "--mode") == 1u64
+    assert count_substr(part_h, "--mode") == 1
 
     // A flag declared directly on a subcommand still beats the ancestor.
     let direct: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "direct", "Direct.")
@@ -576,7 +576,7 @@ test "chained default actions show all default options on root and inherit into 
     let root_h: str = cli.help(s, cli.ROOT_CMD, .Long)
     assert root_h.contains("--d1-flag") && root_h.contains("--d2-flag")
     assert root_h.contains("Root color.") && !root_h.contains("D2 color.")
-    assert count_substr(root_h, "--color") == 1u64
+    assert count_substr(root_h, "--color") == 1
     let m_root: cli.Matches = cli.matches(s.clone(), ["--color", "--d1-flag", "--d2-flag"])?
     assert cli.texts(m_root, cli.ROOT_CMD, "color").len() == 1
     assert cli.texts(m_root, d2, "color").is_empty()
@@ -682,4 +682,189 @@ test "child explicit negate does not hide outer direct option, and filtered rows
     assert part_h.contains("-m, --style") && !part_h.contains("-m, --mode")
     assert part_h.contains("--no-enc") && !part_h.contains("<ENC>")
     assert accepts_argv(s, ["part", "--no-enc", "--style"])
+}
+
+test "exact-token alias precedence, builtin-owned negate fallback, and short-only negate column" {
+    // P1-1: child explicit `negate: ["--quiet"]` beats root exact alias `--quiet`, and child
+    // `-s <VAL>` consumes root exact alias `-safe`.
+    let s: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "rq", .Flag, cli.Attrs {
+        role: .Flag { long: "rq", aliases: ["--quiet"] },
+        help: "Root quiet alias.",
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "safe", .Flag, cli.Attrs {
+        role: .Flag { long: "safe", aliases: ["-safe"] },
+        help: "Root safe alias.",
+    })
+    let run: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "run", "Run.")
+    let _ = cli.arg(mut s, run, "loud", .Flag, cli.Attrs {
+        role: .Flag { long: "loud" },
+        opts: cli.ArgOptions { negate: ["--quiet"] },
+        help: "Child loud.",
+    })
+    let _ = cli.arg(mut s, run, "scope", .Maybe, cli.Attrs {
+        role: .Option { short: "s", long: "scope", value_name: "VAL" },
+        help: "Child scope.",
+    })
+    let run_h: str = cli.help(s, run, .Long)
+    assert run_h.contains("--rq") && !run_h.contains("--quiet")
+    assert run_h.contains("      --safe  Root safe alias.\n") && !run_h.contains("--safe, -safe")
+
+    // P1-1: named subcommand `+i` shadows default-action exact alias `+i`.
+    let sp: cli.Spec = cli.root("tool", "Tool.")
+    let pdef: cli.CmdId = cli.default_sub(mut sp, cli.ROOT_CMD, "Default.")
+    let _ = cli.arg(mut sp, pdef, "interactive", .Flag, cli.Attrs {
+        role: .Flag { long: "interactive", aliases: ["+i"] },
+        help: "Interactive.",
+    })
+    let _ = cli.sub_aliased(mut sp, cli.ROOT_CMD, "insert", ["+i"], "Insert.")
+    let sp_h: str = cli.help(sp, cli.ROOT_CMD, .Long)
+    assert sp_h.contains("insert, +i")
+    assert sp_h.contains("      --interactive  Interactive.\n") && !sp_h.contains("--interactive, +i")
+
+    // P1-2: root `--enc <ENC>` with `negate: ["--help"]` shadowed on `--enc` by child must NOT
+    // fall back to advertising `--help` (owned by the built-in help option).
+    let sb: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut sb, cli.ROOT_CMD, "enc", .Maybe, cli.Attrs {
+        role: .Option { long: "enc", value_name: "ENC" },
+        opts: cli.ArgOptions { negate: ["--help"] },
+        help: "Root encoding.",
+    })
+    let bc: cli.CmdId = cli.sub(mut sb, cli.ROOT_CMD, "sub", "Sub.")
+    let _ = cli.arg(mut sb, bc, "enc", .Flag, cli.Attrs {
+        role: .Flag { long: "enc" },
+        help: "Sub enc.",
+    })
+    let bc_h: str = cli.help(sb, bc, .Long)
+    assert !bc_h.contains("Root encoding.")
+    assert bc_h.contains("-h, --help  Print help\n")
+
+    // P2-3: short-only explicit negate fallback `-N` renders in the short column (2-space indent).
+    let sn: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut sn, cli.ROOT_CMD, "num", .Flag, cli.Attrs {
+        role: .Flag { long: "num" },
+        opts: cli.ArgOptions { negate: ["-N"] },
+        help: "Root num.",
+    })
+    let nc: cli.CmdId = cli.sub(mut sn, cli.ROOT_CMD, "sub", "Sub.")
+    let _ = cli.arg(mut sn, nc, "num", .Flag, cli.Attrs {
+        role: .Flag { long: "num" },
+        help: "Sub num.",
+    })
+    let nc_h: str = cli.help(sn, nc, .Long)
+    assert nc_h.contains("  -N  Root num.\n") && !nc_h.contains("      -N")
+    assert accepts_argv(sn, ["sub", "-N"])
+}
+
+test "entered default-action help, required default usage spelling, deep about/error tip, and Short help" {
+    // P1-3: entering `d2` via positionals (`app a b --help`) matches `app a b --color` (D2 wins).
+    let s: cli.Spec = cli.root("app", "")
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "color", .Flag, cli.Attrs {
+        role: .Flag { long: "color" },
+        help: "Root color.",
+    })
+    let d1: cli.CmdId = cli.default_sub(mut s, cli.ROOT_CMD, "")
+    let _ = cli.arg(mut s, d1, "first", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "FIRST" },
+    })
+    let d2: cli.CmdId = cli.default_sub(mut s, d1, "Deep default about.\n\nSecond paragraph.")
+    let _ = cli.arg(mut s, d2, "color", .Flag, cli.Attrs {
+        role: .Flag { long: "color" },
+        help: "D2 color.",
+        short_help: false,
+    })
+    let _ = cli.arg(mut s, d2, "second", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "SECOND" },
+    })
+
+    // P2-4: deep `cmd_about` fallback + `.Short` help at root vs entered `d2` (where long-only
+    // D2 row is active and withheld, emitting the `--help` tier tip).
+    let short_h: str = cli.help(s, cli.ROOT_CMD, .Short)
+    assert short_h.contains("Deep default about.") && !short_h.contains("Second paragraph.")
+    assert short_h.contains("Root color.") && !short_h.contains("D2 color.")
+    let entered_short: str = try {
+        let _ = cli.matches(s.clone(), ["a", "b", "-h"])?
+        ""
+    } catch { cli.Usage { message, code, .. } => { assert code == 0; message } }
+    assert !entered_short.contains("D2 color.") && !entered_short.contains("Root color.")
+    assert entered_short.contains("Run 'app --help' for the full reference.\n")
+
+    // P1-3: `app a b --help` runs with `st.cmd = d2`, so D2's `--color` beats root's `--color`.
+    let entered_help: str = try {
+        let _ = cli.matches(s.clone(), ["a", "b", "--help"])?
+        ""
+    } catch { cli.Usage { message, code, .. } => { assert code == 0; message } }
+    assert entered_help.contains("D2 color.") && !entered_help.contains("Root color.")
+    let m_entered: cli.Matches = cli.matches(s.clone(), ["a", "b", "--color"])?
+    assert cli.texts(m_entered, d2, "color").len() == 1
+    assert cli.texts(m_entered, cli.ROOT_CMD, "color").is_empty()
+
+    // P2-4: deep default-chain positional triggers `--` pass-through tip on unknown flag.
+    let deep_pos: cli.Spec = cli.root("app", "Root.")
+    let dp1: cli.CmdId = cli.default_sub(mut deep_pos, cli.ROOT_CMD, "")
+    let dp2: cli.CmdId = cli.default_sub(mut deep_pos, dp1, "")
+    let _ = cli.arg(mut deep_pos, dp2, "target", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "TARGET" },
+    })
+    let err_msg: str = try {
+        let _ = cli.matches(deep_pos, ["--bogus"])?
+        ""
+    } catch { cli.Usage { message, .. } => message }
+    assert err_msg.contains("use '-- --bogus'")
+
+    // D2: partially shadowed required default option uses its effective spelling in both Usage and Options.
+    let su: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut su, cli.ROOT_CMD, "mode", .Flag, cli.Attrs {
+        role: .Flag { long: "mode" },
+        help: "Root mode.",
+    })
+    let sub: cli.CmdId = cli.sub(mut su, cli.ROOT_CMD, "run", "Run.")
+    let sdef: cli.CmdId = cli.default_sub(mut su, sub, "")
+    let _ = cli.arg(mut su, sdef, "mode", .One, cli.Attrs {
+        role: .Option { short: "m", long: "mode", value_name: "VALUE" },
+        help: "Required short mode.",
+    })
+    let su_h: str = cli.help(su, sub, .Long)
+    assert su_h.contains("Usage: app run [OPTIONS] -m <VALUE>\n")
+    assert su_h.contains("  -m <VALUE>  Required short mode.\n")
+    assert !su_h.contains("-m, --mode")
+    assert accepts_argv(su, ["run", "-m", "val"])
+
+    // Reset-only `opts.negate` cannot satisfy a required option, so Usage never advertises it as
+    // required; and Usage evaluates pre-operand required spellings at `base` even when `--help`
+    // runs after entering a default child.
+    let sr: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut sr, cli.ROOT_CMD, "mode", .Flag, cli.Attrs {
+        role: .Flag { long: "mode" },
+        help: "Root mode flag.",
+    })
+    let sr_def: cli.CmdId = cli.default_sub(mut sr, cli.ROOT_CMD, "")
+    let _ = cli.arg(mut sr, sr_def, "mode", .One, cli.Attrs {
+        role: .Option { short: "m", long: "mode", value_name: "VALUE" },
+        help: "Required mode value.",
+    })
+    let _ = cli.arg(mut sr, sr_def, "file", .One, cli.Attrs {
+        role: .Positional { value_name: "FILE" },
+    })
+    let sr_entered_help: str = try {
+        let _ = cli.matches(sr.clone(), ["f", "--help"])?
+        ""
+    } catch { cli.Usage { message, code, .. } => { assert code == 0; message } }
+    assert sr_entered_help.contains("Usage: app [OPTIONS] -m <VALUE> <FILE>\n")
+    assert accepts_argv(sr, ["-m", "v", "f"])
+
+    let snr: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut snr, cli.ROOT_CMD, "mode", .Flag, cli.Attrs {
+        role: .Flag { long: "mode" },
+        help: "Root mode flag.",
+    })
+    let snr_run: cli.CmdId = cli.sub(mut snr, cli.ROOT_CMD, "run", "Run.")
+    let snr_def: cli.CmdId = cli.default_sub(mut snr, snr_run, "")
+    let _ = cli.arg(mut snr, snr_def, "mode", .One, cli.Attrs {
+        role: .Option { long: "mode", value_name: "VALUE" },
+        opts: cli.ArgOptions { negate: ["--no-mode"] },
+        help: "Required mode.",
+    })
+    let snr_h: str = cli.help(snr, snr_run, .Long)
+    assert snr_h.contains("Usage: app run [OPTIONS]\n") && !snr_h.contains("Usage: app run [OPTIONS] --no-mode")
 }
