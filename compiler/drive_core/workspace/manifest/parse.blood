@@ -521,7 +521,7 @@ priv fn pkg_link_confined(p: str) -> bool {
 
 /// A `-I`/`-L` dir: one inside the package, or a system header or library tree.
 priv fn pkg_flag_dir(p: str) -> bool {
-    if p.contains(":") || p.contains("@") || p.contains("\\") { return false }
+    if p.contains(":") || p.contains("@") || p.contains("$") || p.contains("\\") { return false }
     if pkg_link_confined(p) { return true }
     if p.contains("..") || p.contains(",") || !pkg_plain_bytes(p) { return false }
     pkg_system_dir(p)
@@ -535,22 +535,19 @@ priv fn pkg_system_dir(p: str) -> bool {
     false
 }
 
-/// An `-rpath` dir: one linker argument with no space or control byte, whose only `@` is the
-/// loader's own `@loader_path`, `@executable_path` or `@rpath`, and whose only `$` is ELF's exact
-/// `$ORIGIN`; any other `@word` is a file `ld` reads its arguments from, and any other `$word` is
-/// an unconfined dynamic-loader token. A dir off `@` is package-relative or one system tree, never
-/// an absolute path of the package's own choosing. `$ORIGIN` allows the binary's own directory, a
-/// descendant (`$ORIGIN/lib`, no `..`), or a single named sibling (`$ORIGIN/../lib` or
-/// `$ORIGIN/../lib64`, never bare `$ORIGIN/..` or `$ORIGIN/../.` which would search an arbitrary
-/// parent directory such as `/tmp` when a binary runs inside `/tmp/private/app`).
+/// Whether `rel` is a non-empty slash-separated relative tail with no empty, `.`, or `..`
+/// segments (which also rejects leading/trailing `/` and `//`).
 priv fn pkg_rpath_clean_rel(rel: str) -> bool {
-    if rel == "" || rel.ends_with("/") { return false }
+    if rel == "" { return false }
     for seg in rel.split("/") {
         if seg == "" || seg == "." || seg == ".." { return false }
     }
     true
 }
 
+/// Whether an ELF `$ORIGIN` rpath fits a confined bundle layout.
+/// Precondition: caller (`pkg_rpath_ok`) has already verified `p` starts with `$`, passes
+/// `pkg_plain_bytes`, and contains no `:`, `,`, `\\`, `@`, or second `$`.
 priv fn pkg_origin_rpath_ok(p: str) -> bool {
     if p == r"$ORIGIN" { return true }
     if !p.starts_with(r"$ORIGIN/") { return false }
@@ -565,15 +562,24 @@ priv fn pkg_origin_rpath_ok(p: str) -> bool {
     pkg_rpath_clean_rel(rel)
 }
 
+/// An `-rpath` dir: one linker argument with no space or control byte, whose only `@` is the
+/// loader's own `@loader_path`, `@executable_path` or `@rpath`, and whose only `$` is ELF's exact
+/// `$ORIGIN`; any other `@word` is a file `ld` reads its arguments from, and any other `$word` is
+/// an unconfined dynamic-loader token. A dir without a leading `@` or `$` is package-relative or
+/// one system tree, never an absolute path of the package's own choosing. Apple `@` roots allow at
+/// most one `..` segment (`ups <= 1`, e.g. `../lib` or `../Frameworks`); ELF `$ORIGIN` allows the
+/// binary's own directory, a clean descendant (`$ORIGIN/lib`, no empty/`.`/`..`), or a named
+/// sibling `$ORIGIN/../lib[/<rel>]` or `$ORIGIN/../lib64[/<rel>]` (never bare `$ORIGIN/..` or
+/// `$ORIGIN/../.`).
 priv fn pkg_rpath_ok(p: str) -> bool {
     if p == "" || p.contains(":") || p.contains(",") || p.contains("\\") || !pkg_plain_bytes(p) { return false }
-    let ups: u64 = 0
-    for seg in p.split("/") { if seg == ".." { ups = ups + 1u64 } }
     if p.starts_with("$") {
         if p[1u64..p.len()].contains("$") || p.contains("@") { return false }
         return pkg_origin_rpath_ok(p)
     }
     if p.contains("$") { return false }
+    let ups: u64 = 0
+    for seg in p.split("/") { if seg == ".." { ups = ups + 1u64 } }
     if !p.starts_with("@") { return ups == 0 && !p.contains("@") && (pkg_link_confined(p) || pkg_system_dir(p)) }
     if p[1u64..p.len()].contains("@") { return false }
     for root in ["@loader_path", "@executable_path", "@rpath"] {

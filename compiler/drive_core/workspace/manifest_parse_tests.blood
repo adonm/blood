@@ -43,6 +43,7 @@ test "manifest rpath admits only confined ORIGIN and keeps dollar out of package
         r"-Wl,-rpath,$ORIGIN/../lib",
         r"-Wl,-rpath,$ORIGIN/../lib64",
         r"-Wl,-rpath,$ORIGIN/../lib/native",
+        r"-Wl,-rpath,$ORIGIN/../lib64/native",
     ] {
         assert pkg_link_ok("ld_flags", flag)
     }
@@ -66,6 +67,17 @@ test "manifest rpath admits only confined ORIGIN and keeps dollar out of package
         r"-Wl,-rpath,$ORIGIN@file",
         r"-Wl,-rpath,$ORIGIN:@file",
         r"-Wl,-rpath,$ORIGIN/@file",
+        r"-Wl,-rpath,$ORIGIN/../libfoo",
+        r"-Wl,-rpath,$ORIGIN//lib",
+        r"-Wl,-rpath,$ORIGIN/foo/../../etc",
+        r"-Wl,-rpath,$ORIGIN\..\etc",
+        r"-Wl,-rpath,$ORIGIN,extra",
+        r"-Wl,-rpath,$ORIGIN /lib",
+        "-Wl,-rpath,$$ORIGIN\tlib",
+        "-Wl,-rpath,$$ORIGIN\nlib",
+        "-Wl,-rpath,$$ORIGIN\x00lib",
+        "-Wl,-rpath,$$ORIGIN\x7flib",
+        r"-Wl,-rpath,/usr/lib/$ORIGIN",
     ] {
         assert !pkg_link_ok("ld_flags", flag)
     }
@@ -73,6 +85,10 @@ test "manifest rpath admits only confined ORIGIN and keeps dollar out of package
         assert !pkg_link_ok(field, r"$ORIGIN/lib")
         assert !pkg_link_ok(field, r"foo/$ORIGIN")
     }
+    assert !pkg_link_ok("c_flags", r"-I$ORIGIN/include")
+    assert !pkg_link_ok("c_flags", r"-I/usr/include/$ORIGIN")
+    assert !pkg_link_ok("ld_flags", r"-L$ORIGIN/lib")
+    assert !pkg_link_ok("ld_flags", r"-L/usr/lib/$ORIGIN")
 }
 
 const MPT_SHA_A: str = "0123456789abcdef0123456789abcdef01234567"
