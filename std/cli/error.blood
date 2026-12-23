@@ -216,16 +216,8 @@ priv fn suggest_long_in(s: cli.Spec, cmd: cli.CmdId, name: str, allow_exact: boo
     if !allow_exact && near.cap == 0 { return .None }
     let target: u64 = cmd.id.to_u64()
     let scoped: Set<u64> = Set.new()
-    let up: u64 = target
-    loop {
-        if !scoped.insert(up) || up == 0 { break }
-        up = s.cmds[up].parent
-    }
-    let down: u64 = target
-    loop {
-        let next: u64 = default_child(s, down)
-        if next == down || !scoped.insert(next) { break }
-        down = next
+    for scope in cmd_option_scopes(s, target) {
+        let _ = scoped.insert(scope)
     }
     for i in 0..s.args.len() {
         if !scoped.contains(s.args[i].cmd) { continue }
@@ -278,14 +270,15 @@ priv fn bare_name(flag: str) -> str {
     flag[i..n].clone()
 }
 
-/// Whether `--` would turn a hyphen-leading token into an operand here: the command, or the
-/// default action it holds, has a positional to take it.
+/// Whether `--` would turn a hyphen-leading token into an operand here: the command, or any
+/// default action in its `default_child` chain, has a positional to take it.
 priv fn has_operands(s: cli.Spec, cmd: cli.CmdId) -> bool {
-    let base: u64 = cmd.id.to_u64()
-    let def: u64 = default_child(s, base)
-    let owns: bool = positionals(s, base).len() > 0
-    let def_owns: bool = def != base && positionals(s, def).len() > 0
-    owns || def_owns
+    for scope in cmd_default_chain(s, cmd.id.to_u64()) {
+        if positionals(s, scope).len() > 0 {
+            return true
+        }
+    }
+    false
 }
 
 /// The error for `flag` (`--name` or `-s`), a token that names no option of `cmd`: the exact

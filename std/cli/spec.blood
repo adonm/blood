@@ -305,6 +305,52 @@ priv fn default_child(s: cli.Spec, cmd: u64) -> u64 {
     }
 }
 
+/// `cmd` followed by every command in its `default_child` chain (outermost first).
+priv fn cmd_default_chain(s: cli.Spec, cmd: u64) -> Vec<u64> {
+    let out: Vec<u64> = [cmd]
+    let cur: u64 = cmd
+    loop {
+        let def: u64 = default_child(s, cur)
+        if def == cur || out.contains(def) { break }
+        out.push(def)
+        cur = def
+    }
+    out
+}
+
+/// Strict parent-chain ancestors of `cmd`, closest-first (`cmd.parent` up to root `0`).
+/// An ancestor's default action is a sibling of `cmd`, not an ancestor, so it is included only
+/// when `cmd` actually sits under it in the parent tree.
+priv fn cmd_ancestors(s: cli.Spec, cmd: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur: u64 = cmd
+    loop {
+        if cur == 0 || s.cmds[cur].parent == cur { break }
+        cur = s.cmds[cur].parent
+        if cur == cmd || out.contains(cur) { break }
+        out.push(cur)
+    }
+    out
+}
+
+/// Canonical command scopes whose options are valid at `cmd`, in parser lookup order (matching
+/// [[lookup_in_scopes]]): `cmd`, its strict ancestors up to root, then `cmd`'s `default_child`
+/// chain. Shared by help, builtin suppression, error suggestions, and completions so none can
+/// drift from what the parser accepts.
+priv fn cmd_option_scopes(s: cli.Spec, cmd: u64) -> Vec<u64> {
+    let out: Vec<u64> = [cmd]
+    for anc in cmd_ancestors(s, cmd) {
+        out.push(anc)
+    }
+    let chain: Vec<u64> = cmd_default_chain(s, cmd)
+    for i in 1..chain.len() {
+        if !out.contains(chain[i]) {
+            out.push(chain[i])
+        }
+    }
+    out
+}
+
 /// Adds `parent`'s default action (`help` becomes `parent`'s about text when `parent` has none),
 /// or returns the one `parent` already has. Traps `requires_violation` when it must add one and
 /// the spec already holds `std.u32.MAX` commands.
@@ -581,33 +627,7 @@ pub fn usage(s: cli.Spec, cmd: cli.CmdId) -> str {
             if has_subs && has_def { break }
         }
     }
-    let in_def: Set<u64> = Set.new()
-    if has_def {
-        // Compute all commands whose default-only parent chain reaches `base` in O(C).
-        let n_cmds: u64 = s.cmds.len()
-        let state: Vec<u8> = Vec.filled(n_cmds, 0u8)
-        if base < n_cmds { state[base] = 2u8; let _ = in_def.insert(base) }
-        for i in 0..n_cmds {
-            if state[i] != 0u8 { continue }
-            let cur: u64 = i
-            let walk: Vec<u64> = []
-            let reaches: bool = loop {
-                if cur == base { break true }
-                if cur < n_cmds && state[cur] != 0u8 { break state[cur] == 2u8 }
-                if !s.cmds[cur].is_default { break false }
-                walk.push(cur)
-                if cur < n_cmds { state[cur] = 1u8 }
-                cur = s.cmds[cur].parent
-            }
-            let mark: u8 = if reaches { 2u8 } else { 1u8 }
-            for w in walk {
-                if w < n_cmds { state[w] = mark }
-                if reaches { let _ = in_def.insert(w) }
-            }
-        }
-    } else {
-        let _ = in_def.insert(base)
-    }
+    let own_chain: Vec<u64> = cmd_default_chain(s, base)
     let path_str: str = cmd_path(s, base)
     let out: str = "Usage: ${path_str}"
     let options: bool = false
@@ -616,7 +636,7 @@ pub fn usage(s: cli.Spec, cmd: cli.CmdId) -> str {
     let pos_opts: str = ""
     let default_operands: bool = false
     for a in s.args {
-        if !in_def.contains(a.cmd) { continue }
+        if !own_chain.contains(a.cmd) { continue }
         if a.form is ArgForm.Positional {
             pos_opts.push(" ${display(a)}")
             if a.cmd != base { default_operands = true }
