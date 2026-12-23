@@ -1,0 +1,1465 @@
+/// Everything `pkg/toml` promises, checked over generated documents and tables of scalars.
+///
+/// `Model` is TOML's table rules written the slow, obvious way over statements, never over text, so
+/// it cannot share a bug with the parser. Every reader must reach its answer, or all must refuse.
+namespace toml
+// ---- What a document means -----------------------------------------------------------------------
+
+/// Who made a table. A header may claim a table only a longer header implied, and dots may extend a
+/// table only inside the section that made it.
+@derive(Copy)
+priv enum Maker { Header, Implied, Dots { section: u64 } }
+
+@derive(Copy)
+priv enum Shape { Leaf, Table, Items }
+
+priv struct Made {
+    priv kind: Shape,
+    priv by: Maker,
+    priv plain: str = "",
+    priv tagged: str = "",
+    priv keys: Vec<str> = [],
+    priv kids: Vec<u64> = [],
+}
+
+priv struct Model {
+    priv nodes: Vec<Made>,
+    priv here: u64 = 0,
+    priv ok: bool = true,
+}
+
+priv fn Model.new() -> Model { Model { nodes: [Made { kind: .Table, by: .Header }] } }
+
+priv fn Model.find(m: Model, at: u64, key: str) -> Option<u64> {
+    for i in 0..m.nodes[at].keys.len() {
+        if m.nodes[at].keys[i] == key { return .Some(m.nodes[at].kids[i]) }
+    }
+    .None
+}
+
+priv fn Model.add(mut m: Model, at: u64, key: str, move n: Made) -> u64 {
+    let id: u64 = m.nodes.len()
+    m.nodes.push(move n)
+    m.nodes[at].keys.push(key.clone())
+    m.nodes[at].kids.push(id)
+    id
+}
+
+/// `[path]`, or `[[path]]` when `items`.
+priv fn Model.header(mut m: Model, path: [str], items: bool) {
+    let at: u64 = 0
+    for i in 0..path.len() {
+        let last: bool = i + 1 == path.len()
+        match m.find(at, path[i]) {
+            .None => {
+                let kind: Shape = if last && items { .Items } else { .Table }
+                let by: Maker = if last { .Header } else { .Implied }
+                at = m.add(at, path[i], Made { kind, by })
+                if last && items { at = m.add(at, "", Made { kind: .Table, by: .Header }) }
+            },
+            .Some(id) => match m.nodes[id].kind {
+                .Leaf => {
+                    m.ok = false
+                    return ()
+                },
+                .Items => {
+                    if last && !items {
+                        m.ok = false
+                        return ()
+                    }
+                    at = if last { m.add(id, "", Made { kind: .Table, by: .Header }) } else { m.nodes[id].kids[m.nodes[id].kids.len() - 1] }
+                },
+                .Table => {
+                    if last && (items || !(m.nodes[id].by is .Implied)) {
+                        m.ok = false
+                        return ()
+                    }
+                    if last { m.nodes[id].by = .Header }
+                    at = id
+                },
+            },
+        }
+    }
+    m.here = at
+}
+
+/// `path = value`, written inside the open section.
+priv fn Model.assign(mut m: Model, path: [str], plain: str, tagged: str) {
+    let at: u64 = m.here
+    let here: u64 = m.here
+    for i in 0..path.len() {
+        let last: bool = i + 1 == path.len()
+        match m.find(at, path[i]) {
+            .None => {
+                at = if last {
+                    m.add(at, path[i], Made { kind: .Leaf, by: .Header, plain: plain.clone(), tagged: tagged.clone() })
+                } else {
+                    m.add(at, path[i], Made { kind: .Table, by: .Dots(here) })
+                }
+            },
+            .Some(id) => {
+                let mine: bool = match m.nodes[id].by { .Header => false, .Implied => true, .Dots(s) => s == here }
+                if last || !mine || !(m.nodes[id].kind is .Table) {
+                    m.ok = false
+                    return ()
+                }
+                m.nodes[id].by = .Dots(here)
+                at = id
+            },
+        }
+    }
+}
+
+priv fn Model.json(m: Model, at: u64, tagged: bool) -> str {
+    if m.nodes[at].kind is .Leaf { return if tagged { m.nodes[at].tagged.clone() } else { m.nodes[at].plain.clone() } }
+    let table: bool = m.nodes[at].kind is .Table
+    let out: str = if table { "{" } else { "[" }
+    for i in 0..m.nodes[at].kids.len() {
+        if i > 0 { out.push(",") }
+        if table { out.push("\"${m.nodes[at].keys[i]}\":") }
+        out.push(m.json(m.nodes[at].kids[i], tagged))
+    }
+    out.push(if table { "}" } else { "]" })
+    out
+}
+
+// ---- Scalars: the source, its `toml-test` type, and its value as JSON prints it ------------------
+
+priv const GOOD: [(str, str, str); 55] = [
+    ("0", "integer", "0"),
+    ("-0", "integer", "0"),
+    ("+0", "integer", "0"),
+    ("+9_001", "integer", "9001"),
+    ("-17", "integer", "-17"),
+    ("0xdead_BEEF", "integer", "3735928559"),
+    ("0x0F", "integer", "15"),
+    ("0o755", "integer", "493"),
+    ("0o0007", "integer", "7"),
+    ("0b1010_0101", "integer", "165"),
+    ("0x0000_0000_0000_0000_0001", "integer", "1"),
+    ("9223372036854775807", "integer", "9223372036854775807"),
+    ("-9223372036854775808", "integer", "-9223372036854775808"),
+    ("0x7fffffffffffffff", "integer", "9223372036854775807"),
+    ("0o777777777777777777777", "integer", "9223372036854775807"),
+    ("0b111111111111111111111111111111111111111111111111111111111111111", "integer", "9223372036854775807"),
+    ("true", "bool", "true"),
+    ("false", "bool", "false"),
+    ("1.5", "float", "1.5"),
+    ("1e3", "float", "1000.0"),
+    ("1E+00", "float", "1.0"),
+    ("-0.0", "float", "-0.0"),
+    ("+0.0", "float", "0.0"),
+    ("1_000.5_0", "float", "1000.5"),
+    ("+3.25E-0_2", "float", "0.0325"),
+    ("0.1", "float", "0.1"),
+    ("123456789.125", "float", "123456789.125"),
+    ("1.7976931348623157e+308", "float", "1.7976931348623157e308"),
+    ("5e-324", "float", "5e-324"),
+    ("1e500", "float", "inf"),
+    ("-1e500", "float", "-inf"),
+    ("-1e-500", "float", "-0.0"),
+    ("inf", "float", "inf"),
+    ("+inf", "float", "inf"),
+    ("-inf", "float", "-inf"),
+    ("nan", "float", "nan"),
+    ("+nan", "float", "nan"),
+    ("-nan", "float", "nan"),
+    ("\"\"", "string", ""),
+    ("''", "string", ""),
+    ("\"q\\\"\\\\\\b\\t\\n\\f\\r\"", "string", "q\\\"\\\\\\b\\t\\n\\f\\r"),
+    ("\"\\u00E9\\U0001F600\\u0000\\u0007\\u000b\\u001F\"", "string", "é😀\\u0000\\u0007\\u000b\\u001f"),
+    ("\"\\u007F\\u0080\\u07FF\\u0800\\uFFFF\\U00010000\\U0010FFFF\"", "string", "\u{7f}\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}"),
+    ("'raw\\n\"q\"'", "string", "raw\\\\n\\\"q\\\""),
+    ("\"\"\"\nx \\ \n\n   y\"\"\"\"\"", "string", "x y\\\"\\\""),
+    ("\"\"\"\"\"a\n\nb\"\"\"", "string", "\\\"\\\"a\\n\\nb"),
+    ("'''\n'a''b''''", "string", "'a''b'"),
+    ("1979-05-27T07:32:00Z", "datetime", "1979-05-27T07:32:00Z"),
+    ("1979-05-27 07:32:00.5-07:30", "datetime", "1979-05-27 07:32:00.5-07:30"),
+    ("2024-06-30t23:59:60+00:00", "datetime", "2024-06-30t23:59:60+00:00"),
+    ("2017-01-01T05:29:60+05:30", "datetime", "2017-01-01T05:29:60+05:30"),
+    ("2024-06-30T23:59:60", "datetime-local", "2024-06-30T23:59:60"),
+    ("0000-02-29", "date-local", "0000-02-29"),
+    ("9999-12-31", "date-local", "9999-12-31"),
+    ("23:59:60.25", "time-local", "23:59:60.25"),
+]
+
+/// Only TOML 1.1 reads these.
+priv const NEW: [(str, str, str); 4] = [
+    ("12:34", "time-local", "12:34:00"),
+    ("2024-01-01 12:34Z", "datetime", "2024-01-01 12:34:00Z"),
+    ("2024-01-01T12:34", "datetime-local", "2024-01-01T12:34:00"),
+    ("\"\\e\\x41\\xe9\"", "string", "\\u001bAé"),
+]
+
+/// Neither version reads these. Each comes with how many bytes into it the mistake is.
+priv const BAD: [(str, u64); 154] = [
+    ("00", 1), ("+01", 2), ("-00", 2), ("0_0", 1), ("1__0", 1), ("_1", 0), ("1_", 1), ("+0x1", 2), ("-0x1", 2), ("0X1", 1), ("0O1", 1),
+    ("0B1", 1), ("0x", 2), ("0o", 2), ("0b", 2), ("0x_1", 2), ("0x1_", 3), ("0x1__2", 3), ("0xg", 2), ("0o8", 2), ("0b2", 2), ("0x1.0", 3),
+    ("0x1p2", 3), ("+", 1), ("+-1", 1), ("9223372036854775808", 19), ("-9223372036854775809", 20), ("18446744073709551615", 20),
+    ("0x8000000000000000", 18), ("0o1000000000000000000000", 24), ("0b1000000000000000000000000000000000000000000000000000000000000000", 66),
+    ("1.", 1), (".5", 0), ("+.5", 1), ("1.e2", 1), ("1e", 2), ("1e+", 3), ("01.5", 1), ("1._0", 1), ("1_.0", 1), ("1_e2", 1), ("1e_2", 2),
+    ("1e+_2", 3), ("1e2_", 3), ("1.0_", 3), ("1.0__2", 3), ("1.2.3", 3), ("1e2.3", 3), ("1e2e3", 3), ("Inf", 0), ("INF", 0), ("+INF", 1),
+    ("NaN", 0), ("inf_0", 3), ("nan0", 3), ("infinity", 3), ("True", 0), ("tru", 0), ("truee", 4), ("x", 0), ("1 2", 2), ("1;", 1),
+    ("1\r2", 1), ("1\u{b}", 1), ("\u{b}1", 0), ("= 1", 0),
+    ("\"\\uD800\"", 3), ("\"\\uDFFF\"", 3), ("\"\\U00110000\"", 3), ("\"\\u123\"", 6), ("\"\\q\"", 2), ("\"\\ \"", 2), ("\"a\nb\"", 2),
+    ("'a\nb'", 2), ("'a''", 3), ("\"\\", 2), ("\"\"\"x\"\"\"\"\"\"", 9), ("'''x''''''", 9), ("\"\"\"a \\ b\"\"\"", 7),
+    ("\"\u{0}\"", 1), ("\"\u{7f}\"", 1), ("'\u{1}'", 1), ("'\u{7f}'", 1), ("\"\"\"a\u{0}\"\"\"", 4), ("'''\u{1f}'''", 3), ("\"\"\"a\rb\"\"\"", 4),
+    ("'''a\rb'''", 4), ("\"\"\"a\\\n\rb\"\"\"", 6), ("\"\"\"a\\ \rb\"\"\"", 6),
+    ("2023-02-29", 8), ("1900-02-29", 8), ("2024-04-31", 8), ("2024-13-01", 5), ("2024-00-01", 5), ("2024-01-00", 8), ("999-01-01", 3),
+    ("10000-01-01", 5), ("2024-1-01", 6), ("2024-01-1", 9), ("2024--1-01", 5), ("2024-01- 1", 8), ("2024-01", 7), ("2024-01-01T24:00:00", 11),
+    ("2024-01-01T00:60:00", 14), ("2024-01-01T1:00:00", 12), ("00:00:61", 6), ("1:00:00", 1), ("12:3", 2), ("2024-01-01T00:00:00+24:00", 20),
+    ("2024-01-01T00:00:00+0100", 22), ("2024-01-01T00:00:00+01", 22), ("2024-01-01T00:00:00Z+01:00", 20), ("2024-01-01T00:00:00+01:00Z", 25),
+    ("2024-01-01T00:00:00.Z", 20), ("2024-01-01T00:00:00.1_2Z", 21), ("2024-01-01T", 11), ("2024-01-01  00:00:00", 12),
+    ("2024-01-01\t00:00:00", 11), ("2024-01-01Z", 10), ("2024-01-01+01:00", 10), ("00:00:00Z", 8), ("00:00:00+01:00", 8),
+    ("2024-01-01T23:59:60Z", 17), ("2017-01-02T05:29:60+05:30", 17),
+    ("[1 2]", 3), ("[1,,2]", 3), ("[1, 2,,]", 6), ("[,]", 1), ("[, 1]", 1), ("[,,]", 1), ("[1, 01]", 5), ("[1, :x]", 4), ("[1, 2] x", 7),
+    ("[1\r]", 2), ("[1}", 2), ("{,}", 1), ("{, a = 1}", 1), ("{a = 1,, b = 2}", 7), ("{a = 1 b = 2}", 7), ("{a = 1\r}", 6), ("{a = 1]", 6),
+    ("{a}", 2), ("{= 1}", 1), ("{a = }", 5), ("{a = 1, a = 2}", 8), ("{a.b = 1, a = 2}", 10), ("{a = 1, a.b = 1}", 8), ("{a = {}, a.b = 1}", 9),
+    ("{a = [], a.b = 1}", 9), ("{a = {b = 1}, a.c = 2}", 14), ("{b.c = 1, b = {d = 2}}", 10),
+    ("1\u{0}", 1), ("[1\u{0}]", 2), ("{a\u{0} = 1}", 2),
+]
+
+/// As `BAD`, but what follows in a document may mend these.
+priv const OPEN: [(str, u64); 10] = [
+    ("", 0), ("# 1", 0), ("1,", 1), ("\"open", 5), ("'open", 5), ("\"\"\"open", 7), ("'''open", 7), ("[1", 2), ("[1 #]", 5), ("{a = 1", 6),
+]
+
+priv fn shown(kind: str, value: str) -> (str, str) {
+    let bare: bool = kind == "integer" || kind == "bool" || (kind == "float" && !value.ends_with("n") && !value.ends_with("f"))
+    (if bare { value.clone() } else { "\"${value}\"" }, "{\"type\":\"${kind}\",\"value\":\"${value}\"}")
+}
+// ---- Drawing a document, with its meaning beside it ----------------------------------------------
+
+/// `Loose` puts any gap, comment and spelling where TOML allows one. `Wide` does so in tables too
+/// big for a fast path to hold. `Plain` is what tools write, which the fast paths are made for.
+@derive(Copy)
+priv enum Style { Loose, Wide, Plain }
+
+/// Keys as JSON prints them, and three ways TOML may spell each.
+priv const NAMES: [(str, [str; 3]); 11] = [
+    ("a", ["a", "'a'", "\"\\u0061\""]),
+    ("b", ["b", "\"b\"", "'b'"]),
+    ("c-1", ["c-1", "\"c-1\"", "'c-1'"]),
+    ("", ["\"\"", "''", "\"\""]),
+    ("a.b", ["\"a.b\"", "'a.b'", "\"a\\u002eb\""]),
+    ("é", ["\"é\"", "'é'", "\"\\u00E9\""]),
+    ("0", ["0", "\"0\"", "'0'"]),
+    ("-1", ["-1", "'-1'", "\"-\\u0031\""]),
+    ("01", ["01", "\"01\"", "'01'"]),
+    ("x=y", ["\"x=y\"", "'x=y'", "\"x\\u003dy\""]),
+    ("q\\\"\\\\\\n", ["\"q\\\"\\\\\\n\"", "\"q\\u0022\\u005c\\u000a\"", "\"\\u0071\\\"\\\\\\n\""]),
+]
+
+/// `text` with its meaning in `want`, every comment it holds in `notes`, the bytes its first mistake
+/// is among in `fault`, and whether it uses anything only TOML 1.1 has.
+priv struct Draft {
+    priv text: str = "",
+    /// The number of the first comment.
+    priv first: u64 = 0,
+    priv notes: Vec<str> = [],
+    priv want: Model,
+    priv fault: Option<(u64, u64)> = .None,
+    priv eol: str,
+    priv spec: Spec,
+    priv style: Style,
+    priv new: bool = false,
+    priv keys: u64 = 0,
+    /// How many arrays of tables a tidy document has.
+    priv lists: u64 = 2,
+}
+
+priv fn one(mut t: std.Tape, xs: [str]) -> str { xs[t.pick(xs.len())].clone() }
+
+priv fn Draft.plain(d: Draft) -> bool { d.style is .Plain }
+
+priv fn Draft.loose(d: Draft) -> bool { d.style is .Loose }
+
+priv fn Draft.gap(mut d: Draft, mut t: std.Tape) {
+    if !d.plain() { d.text.push(one(mut t, ["", " ", "\t", " \t "])) }
+}
+
+/// The rest of a line: sometimes a comment, always a line end.
+priv fn Draft.end(mut d: Draft, mut t: std.Tape) {
+    d.gap(mut t)
+    if t.pick(if d.plain() { 30 } else { 3 }) == 2 {
+        let note: str = "# n${d.first + d.notes.len()};"
+        d.text.push(note)
+        d.text.push(one(mut t, ["", " [x]", " = \"\"\"", " é'", " }, #", " k1 = 0"]))
+        if t.pick(10) == 9 { d.text.push(std.text.repeat("é-", t.pick(80))) }
+        d.notes.push(note)
+    }
+    d.text.push(d.eol)
+}
+
+/// Space inside brackets, over several lines when `lines`.
+priv fn Draft.room(mut d: Draft, mut t: std.Tape, lines: bool) {
+    if lines && (d.plain() || t.pick(4) == 3) { d.end(mut t) }
+    if d.plain() { d.text.push(if lines { "  " } else { " " }) } else { d.gap(mut t) }
+}
+
+priv fn Draft.equals(mut d: Draft, mut t: std.Tape) {
+    d.gap(mut t)
+    d.text.push(if d.plain() { " = " } else { "=" })
+    d.gap(mut t)
+}
+
+/// A key no other statement has, so that a long document stays a good one.
+priv fn Draft.fresh(mut d: Draft, mut t: std.Tape) -> str {
+    d.keys += 1
+    "k${d.keys}${std.text.repeat("_", [0u64, 7, 14, 60][t.pick(4)])}"
+}
+
+/// A dotted key. Returns the names it means.
+priv fn Draft.path(mut d: Draft, mut t: std.Tape) -> Vec<str> {
+    let out: Vec<str> = []
+    if !d.loose() && t.pick(40) != 39 {
+        if t.pick(5) == 4 { out.push("d${t.pick(3)}") }
+        let name: str = if t.pick(100) == 99 { "k${t.pick(d.keys + 1)}" } else { d.fresh(mut t) }
+        out.push(name)
+        d.text.push(std.text.join(out, "."))
+        return out
+    }
+    for i in 0..1 + t.pick(3) {
+        if i > 0 {
+            d.gap(mut t)
+            d.text.push(".")
+            d.gap(mut t)
+        }
+        let (name, spellings): (str, [str; 3]) = NAMES[t.pick(NAMES.len())]
+        d.text.push(one(mut t, spellings))
+        out.push(name.clone())
+    }
+    out
+}
+
+/// A string whose odd parts may sit at any offset, so they cross every block boundary.
+priv fn Draft.long(mut d: Draft, mut t: std.Tape) -> (str, str) {
+    let quote: str = one(mut t, ["\"", "'", "\"\"\"", "'''"])
+    let escapes: bool = quote.starts_with("\"")
+    let lines: bool = quote.len() == 3
+    d.text.push("${quote}x")
+    let json: str = "x"
+    for _ in 0..1 + t.pick(3) {
+        let run: str = std.text.repeat("x", t.pick([70u64, 70, 70, 700][t.pick(4)]))
+        let (raw, value): (str, str) = match t.pick(9) {
+            0 => ("é", "é"),
+            1 => ("日", "日"),
+            2 => ("😀", "😀"),
+            3 => ("#", "#"),
+            4 => ("\\t", if escapes { "\\t" } else { "\\\\t" }),
+            5 => if escapes { ("'", "'") } else { ("\"", "\\\"") },
+            6 => if lines { (d.eol.clone(), "\\n") } else { ("\t", "\\t") },
+            // Lines that would mean something outside the string.
+            7 => if lines { ("${d.eol}[p0]${d.eol}k1 = 0${d.eol}", "\\n[p0]\\nk1 = 0\\n") } else { ("[p0]", "[p0]") },
+            _ => ("", ""),
+        }
+        d.text.push("${run}${raw}x")
+        json.push("${run}${value}x")
+    }
+    d.text.push(quote)
+    shown("string", json)
+}
+
+priv fn Draft.scalar(mut d: Draft, mut t: std.Tape) -> (str, str) {
+    if t.pick(if d.loose() { 60 } else { 2000 }) == 59 {
+        let (bad, at): (str, u64) = BAD[t.pick(BAD.len())]
+        let before: str = bad[0..at].clone()
+        let place: u64 = d.text.len() + before.replace("\n", d.eol).len()
+        if d.want.ok { d.fault = .Some((place, place)) }
+        d.want.ok = false
+        d.text.push(bad.replace("\n", d.eol))
+        return ("", "")
+    }
+    if t.pick(6) == 5 { return d.long(mut t) }
+    let new: bool = d.spec is .V1_1 && t.pick(8) == 7
+    if new { d.new = true }
+    let (raw, kind, value): (str, str, str) = if new { NEW[t.pick(NEW.len())] } else { GOOD[t.pick(GOOD.len())] }
+    d.text.push(raw.replace("\n", d.eol))
+    shown(kind, value)
+}
+
+/// A value of any shape. Returns what it must print, plain and tagged.
+priv fn Draft.value(mut d: Draft, mut t: std.Tape, depth: u64) -> (str, str) {
+    let roll: u64 = t.pick(if depth < 3 { 8 } else { 1 })
+    match if d.style is .Wide && depth < 3 { 4 + roll / 2 } else { roll } {
+        6 => d.array(mut t, depth),
+        7 => d.inline(mut t, depth),
+        _ => d.scalar(mut t),
+    }
+}
+
+priv fn Draft.count(d: Draft, mut t: std.Tape, depth: u64) -> u64 {
+    if d.loose() || depth > 0 { t.pick(4) } else if t.pick(200) == 199 { 2_000 } else { t.pick(40) }
+}
+
+priv fn Draft.array(mut d: Draft, mut t: std.Tape, depth: u64) -> (str, str) {
+    let plain: str = "["
+    let tagged: str = "["
+    let lines: bool = !d.plain() || t.pick(4) == 3
+    let n: u64 = d.count(mut t, depth)
+    d.text.push("[")
+    if lines { d.room(mut t, lines) }
+    for i in 0..n {
+        let (p, g): (str, str) = d.value(mut t, depth + 1)
+        if i > 0 {
+            plain.push(",")
+            tagged.push(",")
+        }
+        plain.push(p)
+        tagged.push(g)
+        if !d.plain() { d.room(mut t, lines) }
+        if i + 1 < n || (lines && t.bool()) {
+            d.text.push(",")
+            d.room(mut t, lines)
+        }
+    }
+    d.text.push("]")
+    ("${plain}]", "${tagged}]")
+}
+
+priv fn Draft.inline(mut d: Draft, mut t: std.Tape, depth: u64) -> (str, str) {
+    let inner: Model = Model.new()
+    let lines: bool = d.spec is .V1_1 && (!d.plain() || t.pick(4) == 3)
+    let n: u64 = d.count(mut t, depth)
+    d.text.push("{")
+    d.space(mut t, lines)
+    for i in 0..n {
+        let path: Vec<str> = d.path(mut t)
+        d.equals(mut t)
+        let good: bool = d.want.ok
+        let (p, g): (str, str) = d.value(mut t, depth + 1)
+        inner.assign(path, p, g)
+        if !inner.ok {
+            d.want.ok = false
+            if good { d.fault = .None }
+        }
+        if !d.plain() { d.space(mut t, lines) }
+        let more: bool = i + 1 < n
+        if more || (lines && t.bool()) {
+            d.text.push(",")
+            if !more { d.new = true }
+            d.space(mut t, lines)
+        }
+    }
+    d.text.push("}")
+    (inner.json(0, false), inner.json(0, true))
+}
+
+/// Space in an inline table, where TOML 1.0 has no room for a line end.
+priv fn Draft.space(mut d: Draft, mut t: std.Tape, lines: bool) {
+    let from: u64 = d.text.len()
+    d.room(mut t, lines)
+    if d.text[from..d.text.len()].contains("\n") { d.new = true }
+}
+
+priv fn Draft.header(mut d: Draft, mut t: std.Tape, items: bool) {
+    d.text.push(if items { "[[" } else { "[" })
+    d.gap(mut t)
+    let path: Vec<str> = []
+    if d.loose() {
+        path = d.path(mut t)
+    } else {
+        let list: str = "p${t.pick(d.lists)}"
+        if items || d.want.find(0, list) is .Some(_) { path.push(list) }
+        if !items {
+            let name: str = if t.pick(60) == 59 { "d${t.pick(3)}" } else { d.fresh(mut t) }
+            path.push(name)
+        }
+        d.text.push(std.text.join(path, "."))
+    }
+    d.gap(mut t)
+    d.text.push(if items { "]]" } else { "]" })
+    d.want.header(path, items)
+}
+
+priv fn draft(mut t: std.Tape) -> Draft {
+    let style: Style = match t.pick(8) { 5 => .Wide, 6 => .Plain, 7 => .Plain, _ => .Loose }
+    drawn(mut t, style)
+}
+
+priv fn drawn(mut t: std.Tape, style: Style) -> Draft {
+    let spec: Spec = if t.pick(4) == 3 { .V1_0 } else { .V1_1 }
+    let d = Draft { want: Model.new(), eol: one(mut t, ["\n", "\r\n"]), spec, style, lists: [2u64, 40][t.pick(2)] }
+    for _ in 0..t.pick(match style { .Loose => 10, .Wide => 30, .Plain => 100 }) {
+        while t.pick(5) == 4 { d.end(mut t) }
+        d.gap(mut t)
+        let from: u64 = d.text.len()
+        let good: bool = d.want.ok
+        let kind: u64 = t.pick(6)
+        if kind < 4 {
+            let path: Vec<str> = d.path(mut t)
+            d.equals(mut t)
+            let (p, g): (str, str) = d.value(mut t, 0)
+            let fine: bool = d.want.ok
+            d.want.ok = true
+            d.want.assign(path, p, g)
+            // When the key is a mistake too, either may be the one reported.
+            if good && !d.want.ok { d.fault = .None }
+            d.want.ok = d.want.ok && fine
+        } else {
+            d.header(mut t, kind == 5)
+        }
+        d.end(mut t)
+        if !d.want.ok && d.fault is .None { d.fault = .Some((from, d.text.len())) }
+    }
+    while t.pick(5) == 4 { d.end(mut t) }
+    if d.want.ok && t.pick(4) == 3 && d.text.ends_with(d.eol) { d.text = d.text[0..d.text.len() - d.eol.len()].clone() }
+    d
+}
+// ---- Paths ---------------------------------------------------------------------------------------
+
+/// The item `seg` names in an array of `len`, counted from the back when negative. A key names one
+/// only when it is a number spelled the usual way.
+priv fn place(seg: PathSeg, len: u64) -> Option<u64> {
+    let raw: i64 = match seg {
+        .Index(i) => i,
+        .Key(name) => {
+            if name.len() > 1 && name.starts_with("0") { return .None }
+            (std.num.parse_u64(name) ?? { return .None }).to_i64()
+        },
+    }
+    let at: i64 = if raw < 0 { raw + len.to_i64() } else { raw }
+    if at < 0 || at >= len.to_i64() { .None } else { .Some(at.to_u64()) }
+}
+
+/// What `segs` name in `v`.
+priv fn walk(v: Value, segs: [PathSeg]) -> Option<Value> {
+    if segs.len() == 0 { return .Some(v.clone()) }
+    let rest: [PathSeg] = segs[1..segs.len()]
+    match v {
+        .Table(entries) => {
+            let .Key(name) = segs[0] else { return .None }
+            for i in 0..entries.len() {
+                if entries[i].key == name { return walk(entries[i].value, rest) }
+            }
+            .None
+        },
+        .Array(items) => walk(items[place(segs[0], items.len())?], rest),
+        _ => .None,
+    }
+}
+
+/// `v` with `value` put at `segs`, or with that place removed. None where nothing can be put there.
+priv fn put(v: Value, segs: [PathSeg], value: Option<Value>) -> Option<Value> {
+    let last: bool = segs.len() == 1
+    let rest: [PathSeg] = segs[1..segs.len()]
+    match v {
+        .Table(entries) => {
+            let .Key(name) = segs[0] else { return .None }
+            let out: Vec<Entry> = []
+            let hit: bool = false
+            for i in 0..entries.len() {
+                if entries[i].key != name {
+                    out.push(entries[i].clone())
+                    continue
+                }
+                hit = true
+                if !last { out.push(Entry { key: name.clone(), value: put(entries[i].value, rest, value)? }) }
+                else if value is .Some(x) { out.push(Entry { key: name.clone(), value: x.clone() }) }
+            }
+            if !hit {
+                let .Some(x) = value else { return .None }
+                let fresh: Value = if last { x.clone() } else { put(.Table { entries: [] }, rest, value)? }
+                out.push(Entry { key: name.clone(), value: fresh })
+            }
+            .Some(.Table { entries: out })
+        },
+        .Array(items) => {
+            let at: u64 = place(segs[0], items.len())?
+            let out: Vec<Value> = []
+            for i in 0..items.len() {
+                if i != at {
+                    out.push(items[i].clone())
+                    continue
+                }
+                if !last { out.push(put(items[i], rest, value)?) }
+                else if value is .Some(x) { out.push(x.clone()) }
+            }
+            .Some(.Array { items: out })
+        },
+        _ => .None,
+    }
+}
+
+/// A path as a user may write it, with the segments it means. Most of them name something in `v`.
+priv fn target(mut t: std.Tape, v: Value) -> (str, Vec<PathSeg>) {
+    let text: str = ""
+    let segs: Vec<PathSeg> = []
+    for depth in 0..1 + t.pick(6) {
+        let at: Value = walk(v, segs) ?? .Table { entries: [] }
+        let seg: PathSeg = match at {
+            .Array(items) => {
+                let i: i64 = t.int_span(-3, items.len().to_i64() + 1)
+                if i >= 0 && t.bool() { .Key(if t.pick(10) == 9 { "0${i}" } else { "${i}" }) } else { .Index(i) }
+            },
+            .Table(entries) => if entries.len() > 0 && t.pick(6) != 5 {
+                let i: u64 = t.pick(entries.len())
+                let deep: bool = t.bool()
+                for j in 0..entries.len() {
+                    let k: u64 = (i + j) % entries.len()
+                    if deep && (entries[k].value is .Table || entries[k].value is .Array) {
+                        i = k
+                        break
+                    }
+                }
+                .Key(entries[i].key.clone())
+            } else {
+                if depth > 0 && t.pick(4) == 3 {
+                    .Index(t.int_span(-2, 2))
+                } else {
+                    let (name, _): (str, [str; 3]) = NAMES[t.pick(NAMES.len())]
+                    .Key(name.clone())
+                }
+            },
+            _ => if t.pick(4) == 3 { .Key("a") } else { break () },
+        }
+        let gap: str = one(mut t, ["", "", " "])
+        match seg {
+            .Key(name) => {
+                if depth > 0 { text.push("${gap}.${gap}") }
+                text.push(if is_valid_bare_key(name) && t.bool() { name.clone() } else if t.bool() && !name.contains("\n") { "'${name}'" } else { format_toml_string(name) })
+            },
+            .Index(i) => text.push("[${gap}${i}${gap}]"),
+        }
+        segs.push(seg)
+    }
+    (text, segs)
+}
+
+/// `segs` as plain names.
+priv fn names_of(segs: [PathSeg]) -> Vec<str> { [match s { .Key(name) => name.clone(), .Index(at) => "${at}" } for s in segs] }
+
+// ---- The laws ------------------------------------------------------------------------------------
+
+/// Fails with the smallest input that breaks the law, in full.
+priv fn holds(p: verify.Proof<()>) needs { std.r#test.Asserts } {
+    if p is .Violated { detail, .. } {
+        dbg(detail.clone())
+        assert false
+    }
+}
+
+/// Where `e` points must be a place in `src`, counted in lines and scalars from one.
+priv fn placed(src: [u8], e: Error) -> bool {
+    if e.offset > src.len() { return false }
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..e.offset {
+        if src[i] == '\n' {
+            line += 1
+            col = 1
+        } else if src[i] < 0x80 || src[i] >= 0xc0 {
+            col += 1
+        }
+    }
+    e.line == line && e.col == col
+}
+
+priv fn text_of(v: Option<Value>) -> str { match v { .Some(x) => encode_json(x, true), .None => "nothing" } }
+
+/// What went wrong when `src` was edited in no way at all, and whether that changed it.
+priv fn untouched(src: [u8], spec: Spec) -> (Option<Error>, bool) {
+    try { (.None, std.bytes.eq(edit_bytes_with(src, [], spec)?.view_of(), src)) } catch {
+        EditError.Parse { error } => (.Some(error), true),
+        EditError.NotFound { .. } | EditError.Conflict { .. } => (.None, false),
+    }
+}
+
+/// The first reader that differs from `parse_bytes_with` on `src`, or "" when all agree.
+priv fn odd_one_out(src: [u8], spec: Spec, segs: [PathSeg], step: u64) -> str {
+    let no: Option<Error> = .None
+    let whole: Value = .Bool { v: false }
+    try { whole = parse_bytes_with(src, spec)? } catch { e => no = .Some(e) }
+
+    let check: Option<Error> = try {
+        check_bytes_with(src, spec)?
+        .None
+    } catch { e => .Some(e) }
+    if check != no { return "check" }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    plain.push_str("P:")
+    let json: Option<Error> = try {
+        json_into_with(src, mut plain, spec)?
+        .None
+    } catch { e => .Some(e) }
+    if json != no { return "json_into" }
+    let tagged: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tags: Option<Error> = try {
+        tagged_json_into_with(src, spec, mut tagged)?
+        .None
+    } catch { e => .Some(e) }
+    if tags != no { return "tagged_json_into" }
+    let part: std.bytes.Bytes = std.bytes.Bytes.new()
+    part.push_str("S:")
+    let found: bool = false
+    let sel: Option<Error> = try {
+        found = select_json_into_with(src, segs, mut part, spec)? is .Found
+        .None
+    } catch { e => .Some(e) }
+    if sel != no { return "select_json_into" }
+    let hit: Option<Value> = .None
+    let seg: Option<Error> = try {
+        hit = select_segments_bytes_with(src, segs, spec)?
+        .None
+    } catch { e => .Some(e) }
+    if seg != no { return "select_segments" }
+    let names: Vec<str> = names_of(segs)
+    let named: Option<Value> = .None
+    let nam: Option<Error> = try {
+        named = select_bytes_with(src, names, spec)?
+        .None
+    } catch { e => .Some(e) }
+    if nam != no { return "select_bytes" }
+    let (edit, same): (Option<Error>, bool) = untouched(src, spec)
+    if edit != no || !same { return "edit" }
+    let tidy: Option<Error> = try {
+        let _ = format_bytes_with(src, FmtOptions { spec })?
+        .None
+    } catch { e => .Some(e) }
+    if tidy != no { return "format" }
+    if no is .Some(e) {
+        if !placed(src, e) { return "error place ${e.line}:${e.col} at ${e.offset}" }
+        return if plain.len() == 2 && tagged.len() == 0 && part.len() == 2 { "" } else { "a refused read wrote output" }
+    }
+
+    if (plain.to_str() ?? "") != "P:${encode_json(whole, false)}" { return "json_into value" }
+    if (tagged.to_str() ?? "") != encode_json(whole, true) { return "tagged_json_into value" }
+    let want: Option<Value> = walk(whole, segs)
+    if text_of(hit) != text_of(want) || text_of(Value.select_segments(whole.clone(), segs)) != text_of(want) { return "select_segments value" }
+    let shown: str = match want { .Some(w) => encode_json(w, false), .None => "" }
+    if found != (want is .Some(_)) || (part.to_str() ?? "") != "S:${shown}" { return "select_json_into value" }
+    let keys: Vec<PathSeg> = [.Key(name.clone()) for name in names]
+    if text_of(named) != text_of(walk(whole, keys)) { return "select_bytes value" }
+
+    // In parts of at least `step` bytes, but for the last.
+    let whole: Value = want ?? whole
+    for tag in [false, true] {
+        let cursor: JsonCursor = JsonCursor.new(tag)
+        let all: str = ""
+        loop {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let done: bool = cursor.fill(whole, step, mut out)
+            all.push(out.to_str() ?? "?")
+            if done { break () }
+            if out.len() < step { return "cursor stopped at ${out.len()} bytes, not ${step}" }
+        }
+        if all != encode_json(whole, tag) { return "cursor" }
+    }
+    ""
+}
+
+test "every reader gives the value TOML's rules give, or refuses at the statement that breaks one" {
+    holds(verify.check(name: "toml_readers", trials: 1500, shrink_replays: 2000) { mut t =>
+        let d: Draft = draft(mut t)
+        let (_, segs): (str, Vec<PathSeg>) = target(mut t, parse_with(d.text, d.spec) ?? .Table { entries: [] })
+        let why: str = odd_one_out(d.text, d.spec, segs, 1 + t.pick([80u64, 80, 1_600][t.pick(3)]))
+        if why == "" {
+            why = try {
+                let v: Value = parse_with(d.text, d.spec)?
+                if !d.want.ok { "read a bad document" }
+                else if encode_json(v, false) != d.want.json(0, false) || encode_json(v, true) != d.want.json(0, true) { "wrong value" }
+                else { "" }
+            } catch { e =>
+                if d.want.ok { "refused a good document: ${e.msg}" }
+                else {
+                    let (from, to): (u64, u64) = d.fault ?? (0, 0)
+                    if e.offset < from || e.offset > to { "refused at ${e.offset}, not in ${from}..${to}: ${e.msg}" } else { "" }
+                }
+            }
+        }
+        // The other version reads the same, or refuses what only 1.1 has.
+        let other: Spec = if d.spec is .V1_0 { .V1_1 } else { .V1_0 }
+        let there: str = try { encode_json(parse_with(d.text, other)?, true) } catch { Error { .. } => "refused" }
+        if why == "" && there != if d.want.ok && !d.new { d.want.json(0, true) } else { "refused" } { why = "the other version gave ${there}" }
+        t.show("text", d.text)
+        t.show("why", why)
+        t.show("want", if d.want.ok { d.want.json(0, false) } else { "a refusal" })
+        why == ""
+    })
+}
+
+test "a damaged document is refused at one real place, or read alike by every reader" {
+    let dirt: [u8] = b"[]{}=.,\"'#\n\r\\\t _-+:TZex09a\x00\x7f\xc3\xa9\xff"
+    holds(verify.check(name: "toml_damage", trials: 1500, shrink_replays: 2000) { mut t =>
+        let d: Draft = draft(mut t)
+        let (_, segs): (str, Vec<PathSeg>) = target(mut t, parse_with(d.text, d.spec) ?? .Table { entries: [] })
+        let whole: [u8] = d.text
+        let src: Vec<u8> = whole.to_vec()
+        for _ in 0..1 + t.pick(2) {
+            if src.len() == 0 { break }
+            let at: u64 = t.pick(src.len())
+            match t.pick(4) {
+                0 => src.truncate(at),
+                1 => { let _ = src.remove(at) ?? 0u8 },
+                2 => src[at] = dirt[t.pick(dirt.len())],
+                _ => src.insert(at, dirt[t.pick(dirt.len())]) ?? (),
+            }
+        }
+        let why: str = odd_one_out(src.view_of(), d.spec, segs, 1 + t.pick([80u64, 80, 1_600][t.pick(3)]))
+        // Bytes that aren't UTF-8 are refused before anything else is.
+        let bad: Option<u64> = try {
+            std.bytes.validate_utf8(src.view_of())?
+            .None
+        } catch { std.Malformed { at } => .Some(at) }
+        if bad is .Some(at) {
+            let said: str = try {
+                check_bytes_with(src.view_of(), d.spec)?
+                "nothing"
+            } catch { e => "${e.offset} ${e.msg}" }
+            if why == "" && said != "${at} input is not valid UTF-8" { why = "bad UTF-8 at ${at}, but said ${said}" }
+        }
+        t.show("text", std.text.from_utf8_lossy(src.view_of()))
+        t.show("why", why)
+        why == ""
+    })
+}
+
+test "a path means its segments however it is spelled, alone or before an equals sign" {
+    holds(verify.check(name: "toml_paths", trials: 1500, shrink_replays: 2000) { mut t =>
+        let d: Draft = draft(mut t)
+        let tree: Value = parse_with(d.text, d.spec) ?? .Table { entries: [] }
+        let (path, segs): (str, Vec<PathSeg>) = target(mut t, tree)
+        // A name can't count from the back.
+        let back: bool = false
+        for s in segs { if s is .Index(at) && at < 0 { back = true } }
+        let got: Option<Vec<str>> = try { .Some(parse_path_with(path, d.spec)?) } catch { Error { .. } => .None }
+        let (left, right): (str, str) = split_assignment_with("${path} = x=1", d.spec) ?? ("", "")
+        t.show("path", path)
+        (parse_segments_with(path, d.spec) ?? []) == segs && left == path && right == " x=1"
+            && match got { .Some(xs) => !back && xs == names_of(segs), .None => back }
+            && text_of(Value.query(tree.clone(), path) ?? .None) == text_of(walk(tree, segs))
+    })
+    for bad in ["", ".", "a.", ".a", "a..b", "a b", "a]", "a[", "a[]", "a[0", "a[01]", "a[-0]", "a[+1]", "a[x]", "a[0]x", "[0]", "'a", "\"\\z\""] {
+        assert "${bad} ${try { parse_segments(bad)?.len() } catch { Error { .. } => 0 }}" == "${bad} 0"
+        assert (split_assignment_with("${bad}=1", .V1_1) ?? ("", "")) == ("", "")
+    }
+    assert (split_assignment_with("a", .V1_1) ?? ("", "")) == ("", "")
+}
+
+/// Tagged JSON with every table's keys in order, so two trees compare without their layout. Unless
+/// `empty`, tables and lists that hold nothing are left out: one that only its last member implied
+/// goes when that member goes.
+priv fn canon(v: Value, empty: bool) -> str {
+    let parts: Vec<str> = []
+    match v {
+        .Table(entries) => {
+            for i in 0..entries.len() {
+                let kid: str = canon(entries[i].value, empty)
+                if empty || (kid != "{}" && kid != "[]") { parts.push("${entries[i].key}=${kid}") }
+            }
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        },
+        .Array(items) => {
+            for i in 0..items.len() { parts.push(canon(items[i], empty)) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        _ => encode_json(v, true),
+    }
+}
+
+/// The first comment of `d` that `text` lost, or "".
+priv fn lost(d: Draft, text: str) -> str {
+    for i in 0..d.notes.len() {
+        if !text.contains(d.notes[i]) { return "lost ${d.notes[i]}" }
+    }
+    ""
+}
+
+priv fn edit_op(gone: bool, path: str, raw: str, flag: bool) -> EditOp {
+    if gone { .Del { path: path.clone(), if_exists: flag } } else { .Set { path: path.clone(), raw_value: raw.clone(), as_string: flag } }
+}
+
+priv fn edited(text: str, ops: [EditOp], spec: Spec) -> Result<str, EditError> {
+    try { .Ok(edit_with(text, ops, spec)?) } catch { e => .Err(e) }
+}
+
+/// Which ways `text` ends its lines: `\n`, `\r\n`, or both. A text of one line counts as `\n`.
+priv fn ends(text: str) -> (bool, bool) {
+    let crlf: bool = text.contains("\r\n")
+    (!crlf || text.replace("\r\n", "").contains("\n"), crlf)
+}
+
+/// A value to write and whether it is one. Now and then it isn't.
+priv fn new_value(mut t: std.Tape, spec: Spec, eol: str) -> (str, bool) {
+    match t.pick(12) {
+        11 => (one(mut t, ["", " ", "1${eol}b = 2", "1 # c", "1, 2", "x", "[1", nested("[", "", "]", 65)]), false),
+        10 | 9 | 8 => {
+            let v = Draft { first: 1_000, want: Model.new(), eol: eol.clone(), spec, style: .Loose }
+            let _ = if t.bool() { v.array(mut t, 1) } else { v.inline(mut t, 1) }
+            (v.text.clone(), v.want.ok)
+        },
+        _ => {
+            let (raw, _, _): (str, str, str) = GOOD[t.pick(GOOD.len())]
+            (raw.replace("\n", eol), true)
+        },
+    }
+}
+
+test "an edit changes what it names and nothing else, and a batch does what its edits do in turn" {
+    holds(verify.check(name: "toml_edits", trials: 1500, shrink_replays: 2000) { mut t =>
+        let d: Draft = draft(mut t)
+        let tree: Value = .Table { entries: [] }
+        let ok: bool = try {
+            tree = parse_with(d.text, d.spec)?
+            true
+        } catch { Error { .. } => false }
+        t.assume(ok)
+        if !ok { return true }
+        let ops: Vec<EditOp> = []
+        let step: str = d.text.clone()
+        let stop: Option<EditError> = .None
+        let del: bool = false
+        let why: str = ""
+        for _ in 0..1 + t.pick(4) {
+            let (path, segs): (str, Vec<PathSeg>) = target(mut t, tree)
+            let gone: bool = t.pick(3) == 2
+            let flag: bool = t.pick(3) == 2
+            let raw_eol: str = if t.pick(8) == 7 { one(mut t, ["\n", "\r\n"]) } else if step.contains("\r\n") { "\r\n" } else { "\n" }
+            let (raw, good): (str, bool) = new_value(mut t, d.spec, raw_eol)
+            t.show("op", if gone { "del ${path}" } else { "set ${path} ${raw}" })
+            ops.push(edit_op(gone, path, raw, flag))
+            // Once an edit is refused, the rest of a batch changes nothing.
+            if stop is .Some(_) { continue }
+
+            let there: Option<Value> = walk(tree, segs)
+            let want: Option<Value> = if gone {
+                if flag && there is .None { .Some(tree.clone()) } else { put(tree, segs, .None) }
+            } else if flag {
+                put(tree, segs, .Some(.Str { v: raw.clone() }))
+            } else if good {
+                put(tree, segs, (parse_with("a = ${raw}", d.spec) ?? tree.clone()).get("a"))
+            } else { .None }
+            let whole: bool = there is .Some(x) && (x is .Table || x is .Array)
+            match edited(step, [edit_op(gone, path, raw, flag)], d.spec) {
+                .Err(e) => {
+                    if want is .Some(_) && !whole {
+                        why = "refused an edit it can make: ${path}"
+                        break ()
+                    }
+                    stop = .Some(e)
+                },
+                .Ok(text) => {
+                    let got: Value = parse_with(text, d.spec) ?? {
+                        why = "wrote a document it cannot read"
+                        break ()
+                    }
+                    let .Some(w) = want else {
+                        why = "made an edit no document allows: ${path}"
+                        break ()
+                    }
+                    if canon(got, false) != canon(w, false) {
+                        why = "wrong value after ${path}"
+                        break ()
+                    }
+                    if !gone && !flag && !text.contains(raw) {
+                        why = "spelled ${raw} another way"
+                        break ()
+                    }
+                    if text.contains("\n") && ends(text) != ends(step) && ends(raw) == ends(step) {
+                        why = "ended a line another way"
+                        break ()
+                    }
+                    if !gone && there is .None {
+                        let back: str = delete_path_with(text, path, false, d.spec) ?? "refused"
+                        if canon(parse_with(back, d.spec) ?? .Bool { v: false }, false) != canon(tree, false) {
+                            why = "deleting ${path} again leaves another value"
+                            break ()
+                        }
+                        if !del && lost(d, back) != "" {
+                            why = lost(d, back)
+                            break ()
+                        }
+                    }
+                    del = del || gone || whole
+                    if !del && lost(d, text) != "" {
+                        why = lost(d, text)
+                        break ()
+                    }
+                    tree = got
+                    step = text
+                },
+            }
+        }
+        let batch: Result<str, EditError> = edited(d.text, ops, d.spec)
+        let same: bool = match batch { .Ok(text) => stop is .None && text == step, .Err(e) => stop is .Some(s) && s == e }
+        if why == "" && !same { why = "a batch differs from its edits in turn" }
+        t.show("text", d.text)
+        t.show("step", step)
+        t.show("batch", match batch { .Ok(text) => text.clone(), .Err(e) => std.text.show(e) })
+        t.show("why", why)
+        why == ""
+    })
+}
+
+/// The path of every scalar in `v`, each after `at`.
+priv fn leaves(v: Value, at: str, mut out: Vec<str>) {
+    match v {
+        .Table(entries) => {
+            for i in 0..entries.len() {
+                let key: str = if is_valid_bare_key(entries[i].key) { entries[i].key.clone() } else { format_toml_string(entries[i].key) }
+                leaves(entries[i].value, if at == "" { key } else { "${at}.${key}" }, mut out)
+            }
+        },
+        .Array(items) => { for i in 0..items.len() { leaves(items[i], "${at}[${i}]", mut out) } },
+        _ => out.push(at.clone()),
+    }
+}
+
+test "many values set at once come out as if set one at a time" {
+    holds(verify.check(name: "toml_batches", trials: 300, shrink_replays: 1000) { mut t =>
+        let d: Draft = drawn(mut t, .Plain)
+        let paths: Vec<str> = []
+        t.assume(d.want.ok)
+        if !d.want.ok { return true }
+        leaves(parse_with(d.text, d.spec) ?? .Table { entries: [] }, "", mut paths)
+        let from: u64 = t.pick(paths.len() + 1)
+        let ops: Vec<EditOp> = []
+        let step: str = d.text.clone()
+        for i in 0..std.num.min(1 + t.pick(100), paths.len()) {
+            let path: str = paths[(from + i) % paths.len()].clone()
+            let raw: str = one(mut t, ["7", "-0.5", "true", "\"x\"", "0x1F", "1_000"])
+            step = edit_with(step, [edit_op(false, path, raw, false)], d.spec) ?? "refused"
+            ops.push(edit_op(false, path, raw, false))
+        }
+        let batch: str = edit_with(d.text, ops, d.spec) ?? "refused"
+        t.show("text", d.text)
+        t.show("step", step)
+        t.show("batch", batch)
+        batch == step && step != "refused"
+    })
+}
+
+/// A document, a change to it, and the document after. `-path` deletes and `path = value` sets.
+priv const EDITS: [(str, str, str); 31] = [
+    ("a = [1, 2, 3]\n", "-a[0]", "a = [2, 3]\n"),
+    ("a = [1, 2, 3]\n", "-a[1]", "a = [1, 3]\n"),
+    ("a = [1, 2, 3]\n", "-a[-1]", "a = [1, 2]\n"),
+    ("a = [1]\n", "-a[0]", "a = []\n"),
+    ("t = { a = 1, b = 2, c = 3 }\n", "-t.a", "t = { b = 2, c = 3 }\n"),
+    ("t = { a = 1, b = 2, c = 3 }\n", "-t.b", "t = { a = 1, c = 3 }\n"),
+    ("t = { a = 1, b = 2, c = 3 }\n", "-t.c", "t = { a = 1, b = 2 }\n"),
+    ("t = { a = 1 }\n", "-t.a", "t = {}\n"),
+    ("t = { a.b = 1, a.c = 2, d = 3 }\n", "-t.a", "t = { d = 3 }\n"),
+    // The comment beside a deleted value goes with it. One on a line of its own stays.
+    ("a = [\n  1, # one\n  # next\n  2, # two\n  3, # three\n]\n", "-a[1]", "a = [\n  1, # one\n  # next\n  3, # three\n]\n"),
+    ("a = [\n  1, # one\n  2,\n  # last\n  3]\n", "-a[2]", "a = [\n  1, # one\n  2,\n  # last\n]\n"),
+    ("a = [1,\n  # next\n  2,\n  3, # three\n]\n", "-a[1]", "a = [1,\n  # next\n  3, # three\n]\n"),
+    ("t = {\n  a = 1, # one\n  # next\n  b = 2, # two\n  c = 3 }\n", "-t.b", "t = {\n  a = 1, # one\n  # next\n  c = 3 }\n"),
+    ("# note\na = 1 # one\nb = 2 # two\n", "-a", "# note\nb = 2 # two\n"),
+    ("[s]\nd.a = 1 # one\nd.b = 2\nc = 3 # three\n", "-s.d", "[s]\nc = 3 # three\n"),
+    // The comment above a deleted table goes too.
+    ("a = 1\n\n# gone\n[s]\nb = 2\n[s.t]\nc = 3\n\n# stays\n[u]\n", "-s", "a = 1\n\n# stays\n[u]\n"),
+    ("[[w]]\na = 1 # one\n[w.t]\nb = 2\n\n# second\n[[w]]\na = 3 # three\n", "-w[0]", "# second\n[[w]]\na = 3 # three\n"),
+    ("a = 1\n\nb = 2\n\nc = 3\n", "-b", "a = 1\n\nc = 3\n"),
+    ("[s]\na = 1\n", "-s.a", "[s]\n"),
+    ("[s]\r\na = 1 # one\r\n", "s.b = 2", "[s]\r\na = 1 # one\r\nb = 2\r\n"),
+    ("[s]\r\na = 1 # one\r\n", "t.b = 2", "[s]\r\na = 1 # one\r\n\r\n[t]\r\nb = 2\r\n"),
+    ("[s]\n  a = 1", "s.b = 2", "[s]\n  a = 1\n  b = 2\n"),
+    ("# note", "a = 1", "# note\na = 1\n"),
+    ("", "a.b.c = 1", "[a.b]\nc = 1\n"),
+    ("a.b = 1\n", "a.c = 2", "a.b = 1\na.c = 2\n"),
+    ("[a.b]\nc = 1\n", "a.d = 2", "[a.b]\nc = 1\n\n[a]\nd = 2\n"),
+    ("t = {}\n", "t.a = 1", "t = { a = 1 }\n"),
+    ("t = { a = 1 }\n", "t.b = 2", "t = { a = 1, b = 2 }\n"),
+    ("t = {\n  a = 1, # one\n}\n", "t.b = 2", "t = {\n  a = 1, # one\n  b = 2,\n}\n"),
+    ("[[w]]\na = 1\n", "w[0].t.b = 2", "[[w]]\na = 1\n\n[w.t]\nb = 2\n"),
+    ("a = 1 # one\n", "a =  2 ", "a = 2 # one\n"),
+]
+
+test "an edit leaves the text around it as it was" {
+    for (before, change, after) in EDITS {
+        let gone: str = std.text.strip_prefix(change, "-") ?? ""
+        let got: str = if gone != "" { delete_path(before, gone)? } else {
+            let (path, raw): (str, str) = split_assignment_with(change, .V1_1)?
+            set_value(before, path, raw)?
+        }
+        assert "${change}: ${got}" == "${change}: ${after}"
+    }
+}
+
+/// The rule of layout that formatted `text` breaks, or "".
+priv fn untidy(text: str, sorted: bool) -> str {
+    if text.contains("\"\"\"") || text.contains("'''") { return "" }
+    let last: str = ""
+    let blank: bool = true
+    let rows: Vec<str> = std.text.lines(text)
+    for i in 0..rows.len() {
+        let row: str = rows[i].clone()
+        if row == "" && blank { return "two blank lines" }
+        blank = row == ""
+        if row.ends_with(" ") || row.ends_with("\t") || row.ends_with("\r") { return "space at the end of a line" }
+        if row.starts_with("[") { last = "" }
+        if sorted && row.starts_with("k") {
+            if row < last { return "keys out of order" }
+            last = row.clone()
+        }
+    }
+    if text != "" && (blank || !text.ends_with("\n")) { "does not end with one line end" } else { "" }
+}
+
+test "formatting keeps the value and every comment, is tidy, and formatting again changes nothing" {
+    holds(verify.check(name: "toml_format", trials: 1500, shrink_replays: 2000) { mut t =>
+        let d: Draft = draft(mut t)
+        let opts = FmtOptions { indent: t.pick(9), sort_keys: t.bool(), spec: d.spec }
+        let first: str = format_with(d.text, opts) ?? "refused"
+        let again: str = format_with(first, opts) ?? "refused twice"
+        let why: str = if !d.want.ok {
+            if first == "refused" { "" } else { "formatted a bad document" }
+        } else {
+            let before: Value = parse_with(d.text, d.spec) ?? .Bool { v: false }
+            let after: Value = parse_with(first, d.spec) ?? .Bool { v: true }
+            if first == "refused" { "refused a good document" }
+            else if canon(before, true) != canon(after, true) { "changed the value" }
+            else if !opts.sort_keys && encode_json(before, true) != encode_json(after, true) { "changed the order" }
+            else if first != again { "not the same twice" }
+            else if lost(d, first) != "" { lost(d, first) }
+            else { untidy(first, opts.sort_keys) }
+        }
+        t.show("text", d.text)
+        t.show("first", first)
+        t.show("again", again)
+        t.show("why", why)
+        why == ""
+    })
+}
+
+/// How far to indent, whether to sort, a document, and the document formatted.
+priv const LAYOUTS: [(u64, bool, str, str); 12] = [
+    (2, false, " \n\t\n", ""),
+    (2, false, "# one  \r\n\r\n\r\n# two\r\n\r\n", "# one\n\n# two\n"),
+    (2, false, "\n a=1   # one \n\n\n\nb . 'c' =   [1,2,]\n# about s\n [ s . t ]  # s\n\n  d='x'\n", "a = 1 # one\n\nb.'c' = [1, 2]\n\n# about s\n[s.t] # s\nd = 'x'\n"),
+    (2, false, "a = [\n # first\n1 , # one\n\n\n 2\n# last\n]\n", "a = [\n  # first\n  1, # one\n\n  2,\n  # last\n]\n"),
+    (2, false, "t = {\n # first\na=1 , # one\n b=2\n}\n", "t = {\n  # first\n  a = 1, # one\n  b = 2,\n}\n"),
+    (4, false, "a = [\n1,\n[\n2,\n],\n]\n", "a = [\n    1,\n    [\n        2,\n    ],\n]\n"),
+    (2, false, "t={a=1,b={c=2}}\ne={}\nl=[ ]\n[[ x . y ]]\n[z]", "t = { a = 1, b = { c = 2 } }\ne = {}\nl = []\n\n[[x.y]]\n\n[z]\n"),
+    (2, false, "a = \"\\u00e9\"\nb = \"\"\"\n  x  \n\"\"\"\nc = '''\n[no]\n'''\n", "a = \"\\u00e9\"\nb = \"\"\"\n  x  \n\"\"\"\nc = '''\n[no]\n'''\n"),
+    (2, true, "# top\n\n# about b\nb = { d = 2, c = 1 }\n# about a\na = 1\n", "# top\n\n# about a\na = 1\n# about b\nb = { c = 1, d = 2 }\n"),
+    (2, true, "[z]\n[[l]]\nb = 1\na = 2\n[l.t]\n[[l]]\n[c]\n", "[c]\n\n[[l]]\na = 2\nb = 1\n\n[l.t]\n\n[[l]]\n\n[z]\n"),
+    (2, false, "# top\n\n[a]\n", "# top\n\n[a]\n"),
+    (2, true, "# note\t\n", "# note\n"),
+]
+
+test "formatting lays a document out one way" {
+    for (indent, sort_keys, before, after) in LAYOUTS { assert format_with(before, FmtOptions { indent, sort_keys, spec: .V1_1 })? == after }
+    // TOML 1.0 has no room for a line end between an inline table's members, only inside their values.
+    assert format_with("t = {a = [\n1,\n2\n], b = 3}\n", FmtOptions { spec: .V1_0 })? == "t = { a = [\n  1,\n  2,\n], b = 3 }\n"
+}
+
+/// Small documents, and what reading each gives: its value, or where its mistake is and what it is.
+priv const SMALL: [(str, str); 65] = [
+    ("", "{}"),
+    (" \t ", "{}"),
+    ("\n\r\n\n", "{}"),
+    ("# only\ta note", "{}"),
+    ("[a]#ok\nb = 1#ok", "{\"a\":{\"b\":1}}"),
+    ("\u{feff}a = 1", "1:1 invalid character at the start of a key"),
+    ("a = 1\r", "1:6 expected a newline after the statement"),
+    ("a", "1:2 expected '=' after a key"),
+    ("a \t", "1:4 expected '=' after a key"),
+    ("a\n= 1", "1:2 expected '=' after a key"),
+    ("a\r= 1", "1:2 expected '=' after a key"),
+    ("a\u{b}= 1", "1:2 expected '=' after a key"),
+    ("a # b", "1:3 expected '=' after a key"),
+    ("a b = 1", "1:3 expected '=' after a key"),
+    ("\"a\"b = 1", "1:4 expected '=' after a key"),
+    ("\"\"\"a\"\"\" = 1", "1:3 expected '=' after a key"),
+    ("a =\n1", "1:4 expected a value"),
+    ("a =\r1", "1:4 expected a value"),
+    ("= 1", "1:1 invalid character at the start of a key"),
+    ("a. = 1", "1:4 invalid character at the start of a key"),
+    ("a..b = 1", "1:3 invalid character at the start of a key"),
+    ("é = 1", "1:1 invalid character at the start of a key"),
+    ("\"a = 1", "1:7 unterminated string"),
+    ("# a\rb", "1:4 control character in a comment"),
+    ("#\u{7f}", "1:2 control character in a comment"),
+    ("'é' = 1 # é\u{1}", "1:12 control character in a comment"),
+    ("[a", "1:3 expected ']' to close the table header"),
+    ("[a]]", "1:4 expected a newline after the statement"),
+    ("[[a]", "1:5 expected ']]' to close the array-of-tables header"),
+    ("[[a] ]", "1:5 expected ']]' to close the array-of-tables header"),
+    ("[ [a]]", "1:3 invalid character at the start of a key"),
+    ("[]", "1:2 invalid character at the start of a key"),
+    ("[a] b", "1:5 expected a newline after the statement"),
+    ("a = 1\r\nb = 2\r\na = [3]\r\n", "3:1 duplicate key"),
+    ("a = 1\na = 2 x", "2:1 duplicate key"),
+    ("a = 1\na = [2\n", "3:1 unterminated array"),
+    ("a.b = 1\na = 2", "2:1 duplicate key"),
+    ("a = 1\na.b = 2", "2:1 cannot open a table under a plain value"),
+    ("a = 1\n[a.b]", "2:2 cannot open a table under a plain value"),
+    ("a = {}\na.b = 2", "2:1 cannot extend an inline table or array"),
+    ("a = [{}]\n[a.b]", "2:2 cannot extend an inline table or array"),
+    ("a = []\n[[a]]", "2:3 cannot extend an inline table or array"),
+    ("[a]\n[a]", "2:2 table is defined more than once"),
+    ("a.b.c = 1\n[a.b]", "2:4 table is defined more than once"),
+    ("[a]\n[[a]]", "2:3 table is defined more than once"),
+    ("[a.b]\n[[a]]", "2:3 table is defined more than once"),
+    ("[[a]]\n[a]", "2:2 cannot redefine an array of tables as a table"),
+    ("[a.b]\nc = 1\n[a]\nb.d = 2", "4:1 cannot extend an already-defined table with a dotted key"),
+    ("[[a.b]]\n[a]\nb.c = 1", "3:1 cannot extend an array of tables with a dotted key"),
+    ("a = 9223372036854775808", "1:24 integer out of range for i64"),
+    ("a = [\n1,\n2", "3:2 unterminated array"),
+    ("a = {b = 1", "1:11 unterminated inline table"),
+    ("a = \"\\uD800\"", "1:8 escape is not a Unicode scalar value"),
+    ("a = \"\\z\"", "1:7 invalid escape in a string"),
+    ("a = 1_", "1:6 an underscore must sit between digits"),
+    ("a = 01", "1:6 a decimal integer cannot have a leading zero"),
+    ("a = 2024-02-30", "1:13 day is out of range for this month"),
+    ("a = 2024-01-01T23:58:60Z", "1:22 a leap second must end a UTC month"),
+    ("a = 12:34.5", "1:10 fractional seconds require seconds"),
+    ("a = 24:00", "1:5 hour must be in 00..23"),
+    ("a = 07:60", "1:8 minute must be in 00..59"),
+    ("a = 01:02:61", "1:11 second must be in 00..60"),
+    ("t = { a = 1,  b = 2 }", "{\"t\":{\"a\":1,\"b\":2}}"),
+    ("[a.b.c]\nz = 1\n[a]\nb.d = 2\n", "{\"a\":{\"b\":{\"c\":{\"z\":1},\"d\":2}}}"),
+    ("[[a]]\n[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[[a.b.c]]\nz = 9\n[[a]]\n[[a.b]]\nx = 3\n[[a.b]]\nx = 4\n", "{\"a\":[{\"b\":[{\"x\":1},{\"x\":2,\"c\":[{\"z\":9}]}]},{\"b\":[{\"x\":3},{\"x\":4}]}]}"),
+]
+
+test "a mistake is reported where it is, in words that say what it is" {
+    for (text, want) in SMALL {
+        let got: str = try { encode_json(parse(text)?, false) } catch { e => "${e.line}:${e.col} ${e.msg}" }
+        assert "${text} gives ${got}" == "${text} gives ${want}"
+        assert odd_one_out(text, .V1_1, [], 7) == ""
+    }
+}
+
+/// Whether every reader and `edit` refuse `a = bad` as many bytes into `bad` as its row says.
+priv fn refused(rows: [(str, u64)], spec: Spec) -> bool needs { std.r#test.Asserts } {
+    for (bad, at) in rows {
+        let got: u64 = try {
+            let _ = parse_with("a = ${bad}", spec)?
+            99
+        } catch { e => e.offset - 4 }
+        assert "${bad}: ${got}" == "${bad}: ${at}"
+        let set: u64 = match edited("a = 0", [edit_op(false, "b", "  ${bad}", false)], spec) { .Err(.Parse { error }) => error.offset, _ => 99 }
+        assert "${bad}: ${set}" == "${bad}: ${if bad == "" { 0 } else { at + 2 }}"
+    }
+    true
+}
+
+test "each scalar reads as its row says, and the rest are refused where their row says" {
+    for spec in [Spec.V1_0, .V1_1] {
+        for (raw, kind, value) in GOOD {
+            let (_, tagged): (str, str) = shown(kind, value)
+            let doc: Value = parse_with("a = ${raw}", spec)?
+            assert encode_json(doc, true) == "{\"a\":${tagged}}"
+            // Of the getters, only the one for its type gives the value back.
+            let got: str = ""
+            if doc.get_str("a") is .Some(v) { got.push(encode_json(.Str { v: v.clone() }, true)) }
+            if doc.get_int("a") is .Some(v) { got.push(encode_json(.Int { v }, true)) }
+            if doc.get_float("a") is .Some(v) { got.push(encode_json(.Float { v }, true)) }
+            if doc.get_bool("a") is .Some(v) { got.push(encode_json(.Bool { v }, true)) }
+            if doc.get_datetime("a") is .Some((raw, kind)) { got.push(encode_json(.DateTime { raw: raw.clone(), kind }, true)) }
+            assert got == tagged && doc.get_table("a") is .None && doc.get_array("a") is .None
+        }
+        for (raw, kind, value) in NEW {
+            let (_, tagged): (str, str) = shown(kind, value)
+            let got: str = try { encode_json(parse_with("a = ${raw}", spec)?, true) } catch { Error { .. } => "refused" }
+            assert got == if spec is .V1_1 { "{\"a\":${tagged}}" } else { "refused" }
+        }
+        assert refused(BAD, spec) && refused(OPEN, spec)
+    }
+    let nest: Value = parse("t = {a = 1}\nl = [1]")?
+    assert text_of(nest.get_table("t")) == "{\"a\":{\"type\":\"integer\",\"value\":\"1\"}}" && nest.get_table("l") is .None
+    assert nest.get_array("l") is .Some(items) && items.len() == 1 && items[0] is .Int(1) && nest.get_array("t") is .None
+}
+
+/// `core` inside `n` pairs of `open` and `shut`.
+priv fn nested(open: str, core: str, shut: str, n: u64) -> str { "${std.text.repeat(open, n)}${core}${std.text.repeat(shut, n)}" }
+
+test "documents and paths nest 64 levels deep and no deeper" {
+    for n in 60..70 {
+        // An array of tables is two levels: the array, and the table in it.
+        let lists: str = ""
+        for i in 0..n / 2 { lists.push("[[${nested("a.", "a", "", i)}]]\n") }
+        for (text, deep) in [
+            ("a = ${nested("[", "", "]", n)}", n),
+            ("a = ${nested("[", "1", "]", n)}", n),
+            ("a = ${nested("{a=", "1", "}", n)}", n),
+            ("a = ${nested("{a=", "{${nested("a.", "a = 1", "", 30)}}", "}", n - 31)}", n),
+            ("${nested("a.", "a", "", n - 1)} = 1", n),
+            ("[${nested("a.", "a", "", n - 1)}]", n),
+            ("[[${nested("a.", "a", "", n - 2)}]]", n),
+            ("${lists}k = 1", n / 2 * 2),
+        ] {
+            let ok: bool = try {
+                let _ = parse(text)?
+                true
+            } catch { Error { .. } => false }
+            assert "${text} ${ok}" == "${text} ${deep <= 64}"
+            assert odd_one_out(text, .V1_1, [], 7) == ""
+        }
+        for path in [nested("a.", "a", "", n), "a${std.text.repeat("[0]", n)}"] {
+            assert (parse_segments(path) ?? []).len() == if n > 64 { 0 } else { n + 1 }
+            assert (split_assignment_with("${path}=1", .V1_1) ?? ("", "")) == if n > 64 { ("", "") } else { (path.clone(), "1") }
+        }
+    }
+}
+
+/// `a = raw` reads as `want` in every reader, or is refused by all where `want` is None.
+priv fn misread(raw: str, spec: Spec, want: Option<str>) -> str {
+    let text: str = "a = ${raw}"
+    let got: Option<str> = try { .Some(encode_json(parse_with(text, spec)?, true)) } catch { Error { .. } => .None }
+    if got != want { "read ${got ?? "nothing"}, not ${want ?? "nothing"}" } else { odd_one_out(text, spec, [], 7) }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+test "a date, a time or both reads exactly when its fields are on the calendar and the clock" {
+    holds(verify.check(name: "toml_times", trials: 4000, shrink_replays: 2000) { mut t =>
+        let spec: Spec = if t.bool() { .V1_0 } else { .V1_1 }
+        let year: str = one(mut t, ["2023", "0000", "0004", "1900", "2000", "9999"])
+        let y: u64 = std.num.parse_u64(year) ?? 1
+        let m: u64 = if t.bool() { t.pick(14) } else { 2 }
+        let d: u64 = [1u64, 0, 28, 29, 30, 31, 32][t.pick(7)]
+        let (h, n, s): (u64, u64, u64) = ([12u64, 0, 23, 24][t.pick(4)], [30u64, 0, 59, 60][t.pick(4)], [30u64, 0, 59, 60, 61][t.pick(5)])
+        let (oh, om): (u64, u64) = ([7u64, 0, 14, 23, 24][t.pick(5)], [30u64, 0, 59, 60][t.pick(4)])
+        let zone: str = one(mut t, ["", "Z", "z", "+${two(oh)}:${two(om)}", "-${two(oh)}:${two(om)}"])
+        let part: str = one(mut t, ["", ".5", ".123456789012", "."])
+        let short: bool = t.pick(8) == 7
+        let what: u64 = t.pick(6)
+        let (dated, timed): (bool, bool) = (what != 5, what != 4)
+        let date: str = if dated { "${year}-${two(m)}-${two(d)}" } else { "" }
+        let gap: str = if dated && timed { one(mut t, ["T", "t", " "]) } else { "" }
+        let head: str = if timed { "${date}${gap}${two(h)}:${two(n)}" } else { date }
+        let tail: str = if !timed { "" } else if short { part.clone() } else { ":${two(s)}${part}" }
+
+        let leap: bool = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+        let last: u64 = match m { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+        let far: bool = zone.len() > 1
+        // Second 60 ends a month in UTC. Without a date or an offset, some date or offset could make it so.
+        let utc: i64 = (h * 60 + n).to_i64() - if far { (oh * 60 + om).to_i64() * if zone.starts_with("-") { -1 } else { 1 } } else { 0 }
+        let ends: bool = !dated || if zone == "" { d == 1 || d == last } else { (d == last && utc == 1439) || (d == 1 && utc == -1) }
+        let day: bool = m >= 1 && m <= 12 && d >= 1 && d <= last
+        let clock: bool = h < 24 && n < 60 && if short { spec is .V1_1 && part == "" } else { part != "." && (s < 60 || (s == 60 && ends)) }
+        let zoned: bool = zone == "" || (dated && timed && (!far || (oh < 24 && om < 60)))
+        let good: bool = (!dated || day) && (!timed || clock) && zoned
+        let kind: str = if !timed { "date-local" } else if !dated { "time-local" } else if zone == "" { "datetime-local" } else { "datetime" }
+        let raw: str = "${head}${tail}${zone}"
+        let (_, want): (str, str) = shown(kind, if timed && short { "${head}:00${zone}" } else { raw })
+        let why: str = misread(raw, spec, if good { .Some("{\"a\":${want}}") } else { .None })
+        t.show("raw", raw)
+        t.show("why", why)
+        why == ""
+    })
+}
+priv fn digit(s: str, at: u64, base: u64) -> bool {
+    if at >= s.len() { return false }
+    let c: u64 = s.byte(at).to_u64()
+    let v: u64 = if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 103 { c - 87 } else if c >= 65 && c < 71 { c - 55 } else { 99 }
+    v < base
+}
+
+/// Where digits, each pair with at most one underscore between, stop. None where no digit stands.
+priv fn digits(s: str, from: u64, base: u64) -> Option<u64> {
+    if !digit(s, from, base) { return .None }
+    let at: u64 = from + 1
+    loop {
+        if digit(s, at, base) { at += 1 }
+        else if at < s.len() && s.byte(at) == '_' && digit(s, at + 1, base) { at += 2 }
+        else { return .Some(at) }
+    }
+}
+
+/// The type and value TOML gives `s`, by its grammar for numbers. None where it has none.
+priv fn number(s: str) -> Option<(str, str)> {
+    let clean: str = s.replace("_", "")
+    for (head, base) in [("0x", 16u8), ("0o", 8u8), ("0b", 2u8)] {
+        if s.starts_with(head) {
+            if digits(s, 2, base.to_u64())? != s.len() { return .None }
+            let v: u64 = std.num.parse_u64_radix(clean[2..clean.len()], base) ?? { return .None }
+            return if v > std.i64.MAX.to_u64() { .None } else { .Some(("integer", "${v}")) }
+        }
+    }
+    let from: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    let at: u64 = digits(s, from, 10)?
+    if s.byte(from) == '0' && at > from + 1 { return .None }
+    let whole: bool = at == s.len()
+    if at < s.len() && s.byte(at) == '.' { at = digits(s, at + 1, 10)? }
+    if at < s.len() && (s.byte(at) == 'e' || s.byte(at) == 'E') {
+        at += 1
+        if at < s.len() && (s.byte(at) == '+' || s.byte(at) == '-') { at += 1 }
+        at = digits(s, at, 10)?
+    }
+    if at != s.len() { return .None }
+    let bare: str = if s.starts_with("+") { clean[1..clean.len()].clone() } else { clean.clone() }
+    if whole { return .Some(("integer", "${std.num.parse_i64(bare) ?? { return .None }}")) }
+    .Some(("float", encode_json(.Float { v: std.num.parse_f64(bare) ?? { return .None } }, false)))
+}
+
+test "a number reads exactly when TOML's grammar gives it a value, and as that value" {
+    let bits: [str; 24] = ["1", "0", "9", "_", ".", "e", "E", "+", "-", "0x", "0o", "0b", "a", "F", "7", "x", "00", "123456789",
+        "9223372036854775807", "9223372036854775808", "7fffffffffffffff", "8000000000000000", "e-3", ".25"]
+    holds(verify.check(name: "toml_numbers", trials: 6000, shrink_replays: 2000) { mut t =>
+        let raw: str = one(mut t, ["", "+", "-", ""])
+        if t.pick(3) == 2 {
+            // A float long and large enough for a quick way of reading it to round wrong.
+            raw.push("${t.pick(10)}.")
+            for _ in 0..1 + t.pick(18) { raw.push("${t.pick(10)}") }
+            raw.push("e${t.int_span(-45, 45)}")
+        } else {
+            for _ in 0..1 + t.pick(6) { raw.push(one(mut t, bits)) }
+        }
+        let want: Option<str> = match number(raw) {
+            .Some((kind, value)) => {
+                let (_, tagged): (str, str) = shown(kind, value.replace("\"", ""))
+                .Some("{\"a\":${tagged}}")
+            },
+            .None => .None,
+        }
+        let why: str = misread(raw, .V1_1, want)
+        t.show("raw", raw)
+        t.show("why", why)
+        why == ""
+    })
+}
+
+test "the short forms read TOML 1.1 with default options" {
+    let text: str = "b = 12:30\na = [1, {c = 'x'}]\n"
+    let src: [u8] = text
+    let whole: str = encode_json(parse_with(text, .V1_1)?, true)
+    let item: str = "{\"type\":\"string\",\"value\":\"x\"}"
+    assert encode_json(parse(text)?, true) == whole && encode_json(parse_bytes(src)?, true) == whole
+    check(text)?
+    check_with(text, .V1_1)?
+    check_bytes(src)?
+    assert (try {
+        check("a =")?
+        false
+    } catch { Error { .. } => true })
+    assert select_bytes(src, ["a", "9"])? is .None && select_segments_bytes(src, [.Key("a"), .Index(std.i64.MIN)])? is .None
+    let segs: Vec<PathSeg> = parse_segments("a[1].c")?
+    assert text_of(select_bytes(src, parse_path("a.1.c")?)?) == item && text_of(select_segments_bytes(src, segs)?) == item
+    assert text_of(Value.query(parse(text)?, "a[-1].c")?) == item
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert select_json_into(src, segs, mut out)? is .Found
+    json_into(src, mut out)?
+    assert out.to_str()? == "\"x\"${encode_json(parse(text)?, false)}"
+    let set: str = "b = 12:30\na = [1, {c = \"y\"}]\n"
+    assert set_value(text, "a[1].c", "\"y\"")? == set && set_value_with(text, "a[1].c", "\"y\"", .V1_1)? == set
+    assert set_string_with(text, "a[1].c", "y", .V1_1)? == set
+    assert edit(text, [.Set { path: "a[1].c", raw_value: "y", as_string: true }])? == set
+    assert delete_path(text, "b")? == "a = [1, {c = 'x'}]\n" && delete_path_with(text, "z", true, .V1_1)? == text
+    assert format(text)? == format_with(text, FmtOptions { indent: 2, sort_keys: false, spec: .V1_1 })?
+    assert (try {
+        format_with(text, FmtOptions { indent: 64 })?
+        true
+    } catch { Error { .. } => false })
+    assert (try {
+        format_with(text, FmtOptions { indent: 65 })?
+        false
+    } catch { Error { .. } => true })
+}
+
+test "seeking a selected path agrees with reading the whole document" {
+    let cases: [(str, str); 4] = [
+        ("[[items]]\nname =", "items[-1].name"),
+        ("[[items]]\nname = 1\n[[items]]\nname = \"plain\"\n", "items[-1].name"),
+        ("a = []\n[[a]]\n", "a"),
+        ("[[a]]\n[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[[a.b.c]]\nz = 9\n[[a]]\n[[a.b]]\nx = 3\n[[a.b]]\nx = 4\n", "a[1].b[1].x"),
+    ]
+    for (text, path) in cases {
+        let segs: Vec<PathSeg> = parse_segments(path)?
+        assert odd_one_out(text, .V1_1, segs, 7) == ""
+    }
+}
