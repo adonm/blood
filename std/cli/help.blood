@@ -258,15 +258,22 @@ priv fn has_hidden_cmd(s: cli.Spec, base: u64) -> bool {
     }
 }
 
-/// Whether `base` (or any command in `own_chain`) has a row (argument or child command) that
-/// `level` withholds.
-priv fn has_more(s: cli.Spec, base: u64, own_chain: Vec<u64>, level: cli.HelpLevel) -> bool {
+/// Whether `base` (or any unshadowed row on `own_chain`) has a row (argument or child command)
+/// that `level` withholds.
+priv fn has_more(
+    s: cli.Spec,
+    base: u64,
+    own_chain: Vec<u64>,
+    shadowed: Set<u64>,
+    level: cli.HelpLevel,
+) -> bool {
     if level is cli.HelpLevel.All { return false }
     if has_hidden_cmd(s, base) {
         return true
     }
-    for a in s.args {
-        if own_chain.contains(a.cmd) && !row_visible(a, level) {
+    for ai in 0..s.args.len() {
+        let a = s.args[ai]
+        if own_chain.contains(a.cmd) && !shadowed.contains(ai) && !row_visible(a, level) {
             return true
         }
     }
@@ -304,12 +311,13 @@ priv fn push_arg_spellings(a: cli.Arg, mut out: Vec<str>) {
     }
 }
 
-/// Every argv option token claimed by `own_chain` (`base` and its `default_child` chain).
-priv fn base_claimed_spellings(s: cli.Spec, own_chain: Vec<u64>) -> Set<str> {
+/// Every argv option token claimed directly by `cmd` (excluding its `default_child` chain,
+/// which sits below strict ancestors in [[cmd_option_scopes]] precedence).
+priv fn cmd_claimed_spellings(s: cli.Spec, cmd: u64) -> Set<str> {
     let claimed: Set<str> = Set.new()
     let scratch: Vec<str> = []
     for a in s.args {
-        if own_chain.contains(a.cmd) {
+        if a.cmd == cmd {
             scratch.clear()
             push_arg_spellings(a, mut scratch)
             for tok in scratch { let _ = claimed.insert(tok.clone()) }
@@ -368,17 +376,25 @@ priv fn builtin_rows(s: cli.Spec, base: u64) -> Vec<Row> {
     rows
 }
 
-/// `base`'s own arguments (and those of its `default_child` chain `own_chain`), grouped into
-/// the sections its arguments name (in declaration order), then the unnamed positionals under
-/// `Arguments` and the unnamed options under `Options`.
-priv fn arg_sections(mut out: str, s: cli.Spec, base: u64, own_chain: Vec<u64>, level: cli.HelpLevel) {
+/// `base`'s own arguments (and unshadowed arguments of its `default_child` chain `own_chain`),
+/// grouped into the sections its arguments name (in declaration order), then the unnamed
+/// positionals under `Arguments` and the unnamed options under `Options`.
+priv fn arg_sections(
+    mut out: str,
+    s: cli.Spec,
+    base: u64,
+    own_chain: Vec<u64>,
+    shadowed: Set<u64>,
+    level: cli.HelpLevel,
+) {
     let sec_idx: Map<str, u64> = Map.new()
     let buckets: Vec<Vec<Row>> = []
     let order: Vec<(str, u64)> = []
     let pos: Vec<Row> = []
     let opts: Vec<Row> = []
-    for a in s.args {
-        if !own_chain.contains(a.cmd) { continue }
+    for ai in 0..s.args.len() {
+        let a = s.args[ai]
+        if !own_chain.contains(a.cmd) || shadowed.contains(ai) { continue }
         // Register named sections before visibility filtering so section ordering stays identical
         // across HelpLevel::Short/Long/All.
         if a.section.len > 0 {
@@ -415,23 +431,21 @@ priv fn arg_sections(mut out: str, s: cli.Spec, base: u64, own_chain: Vec<u64>, 
 }
 
 /// Every option declared by a strict ancestor of `base` (via [[cmd_ancestors]]), rendered
-/// root-first under `Global Options:`. Because [[cmd_ancestors]] follows only real parent links
-/// (matching [[cmd_option_scopes]] and the parser's [[lookup_in_scopes]]), a sibling default
-/// action's options are never advertised here; an option whose spellings are all claimed by
-/// `base` (or a closer ancestor) is omitted.
+/// root-first under `Global Options:`. Follows [[cmd_option_scopes]] (and [[lookup_in_scopes]]'s
+/// zero-allocation walk in `scan.blood`): `claimed` enters holding `base`'s own spellings and
+/// exits holding `base` plus every strict ancestor's spellings, so closer ancestors shadow outer
+/// ones while lower-priority `default_child` options never hide a winning ancestor option.
 priv fn global_rows(
     s: cli.Spec,
     base: u64,
-    own_chain: Vec<u64>,
+    mut claimed: Set<str>,
     level: cli.HelpLevel,
     mut has_more_global: bool,
 ) -> Vec<Row> {
     let rows: Vec<Row> = []
-    // Closest-first strict ancestors: `ancestors[0]` is `base.parent`, `ancestors[last]` is root.
     let ancestors: Vec<u64> = cmd_ancestors(s, base)
     if ancestors.is_empty() { return rows }
     let n_anc: u64 = ancestors.len()
-    // Bucket index `k` is root-first: `k = 0` is root, `k = n_anc - 1` is `base.parent`.
     let anc_bucket: Map<u64, u64> = Map.new()
     let buckets: Vec<Vec<u64>> = Vec.with_capacity(n_anc)
     for k in 0..n_anc {
@@ -443,7 +457,6 @@ priv fn global_rows(
             buckets[k].push(ai)
         }
     }
-    let claimed: Set<str> = base_claimed_spellings(s, own_chain)
     let scratch: Vec<str> = []
     let seen_bucket: Vec<str> = []
     let bucket_rows: Vec<Vec<Row>> = Vec.with_capacity(n_anc)
@@ -472,10 +485,34 @@ priv fn global_rows(
     rows
 }
 
+/// Argument indices on strict `default_child` scopes (`own_chain[1..]`) whose spellings are all
+/// claimed by a higher-priority scope (`base`, a strict ancestor, or an outer `default_child`).
+priv fn shadowed_default_args(s: cli.Spec, own_chain: Vec<u64>, mut claimed: Set<str>) -> Set<u64> {
+    let shadowed: Set<u64> = Set.new()
+    if own_chain.len() <= 1 { return shadowed }
+    let scratch: Vec<str> = []
+    let seen_scope: Vec<str> = []
+    for ci in 1..own_chain.len() {
+        let scope: u64 = own_chain[ci]
+        seen_scope.clear()
+        for ai in 0..s.args.len() {
+            let a = s.args[ai]
+            if a.cmd == scope && is_named(a) {
+                if all_spellings_claimed(a, claimed, mut scratch) {
+                    let _ = shadowed.insert(ai)
+                }
+                for tok in scratch { seen_scope.push(tok.clone()) }
+            }
+        }
+        for tok in seen_scope { let _ = claimed.insert(tok.clone()) }
+    }
+    shadowed
+}
+
 /// First non-empty about text along `own_chain`.
 priv fn cmd_about(s: cli.Spec, own_chain: Vec<u64>) -> str {
     for cid in own_chain {
-        if s.cmds[cid].help.len > 0 {
+        if s.cmds[cid].help.len() > 0 {
             return s.cmds[cid].help.clone()
         }
     }
@@ -498,9 +535,11 @@ pub fn help(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel) -> str {
     out.push(usage_block(s, cmd))
     let cmds: Vec<Row> = command_rows(s, base, level)
     render_section(mut out, "Commands", cmds, s.wrap)
-    arg_sections(mut out, s, base, own_chain, level)
+    let claimed: Set<str> = cmd_claimed_spellings(s, base)
     let more_global: bool = false
-    let globals: Vec<Row> = global_rows(s, base, own_chain, level, mut more_global)
+    let globals: Vec<Row> = global_rows(s, base, mut claimed, level, mut more_global)
+    let shadowed: Set<u64> = shadowed_default_args(s, own_chain, mut claimed)
+    arg_sections(mut out, s, base, own_chain, shadowed, level)
     render_section(mut out, "Global Options", globals, s.wrap)
     if s.after_help.len > 0 && base == 0 {
         // Printed verbatim: after-help is example text a program preformatted (indented shell
@@ -511,7 +550,7 @@ pub fn help(s: cli.Spec, cmd: cli.CmdId, level: cli.HelpLevel) -> str {
             out.push("\n")
         }
     }
-    if more_global || has_more(s, base, own_chain, level) {
+    if more_global || has_more(s, base, own_chain, shadowed, level) {
         out.push("\n")
         if level is cli.HelpLevel.Short {
             out.push("Run '${cmd_path(s, base)} --help' for the full reference.\n")

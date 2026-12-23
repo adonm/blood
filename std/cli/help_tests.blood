@@ -365,73 +365,68 @@ priv fn accepts_argv(s: cli.Spec, argv: Vec<str>) -> bool {
 
 test "subcommand help matches parser across default actions, nested subcommands, and globals" {
     let s: cli.Spec = cli.with_version(cli.root("tool", "Root tool."), "tool 1.0")
-    let _ = cli.arg(mut s, cli.ROOT_CMD, "root_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "root-flag" },
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "root_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "root-flag" },
         help: "Root global flag.",
     })
-    let _ = cli.arg(mut s, cli.ROOT_CMD, "root_secret", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "root-secret" },
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "root_secret", .Flag, cli.Attrs {
+        role: .Flag { long: "root-secret" },
         help: "Hidden root flag.",
         hidden: true,
     })
 
-    // Root's default action (sibling of named root subcommands).
     let def0: cli.CmdId = cli.default_sub(mut s, cli.ROOT_CMD, "Default action.")
-    let _ = cli.arg(mut s, def0, "def0_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "def0-flag" },
+    let _ = cli.arg(mut s, def0, "def0_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "def0-flag" },
         help: "Root default flag.",
     })
-    let _ = cli.arg(mut s, def0, "def0_secret", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "def0-secret" },
+    let _ = cli.arg(mut s, def0, "def0_secret", .Flag, cli.Attrs {
+        role: .Flag { long: "def0-secret" },
         help: "Hidden root default flag.",
         hidden: true,
     })
-    let _ = cli.arg(mut s, def0, "dir", cli.Kind.Maybe, cli.Attrs {
-        role: cli.ArgRole.Positional { value_name: "DIR" },
+    let _ = cli.arg(mut s, def0, "dir", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "DIR" },
         help: "Working dir.",
     })
 
-    // Named root subcommand: sibling of def0.
     let fmt: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "fmt", "Format files.")
-    let _ = cli.arg(mut s, fmt, "fmt_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "fmt-flag" },
+    let _ = cli.arg(mut s, fmt, "fmt_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "fmt-flag" },
         help: "Fmt local flag.",
     })
 
-    // Two-level nested subcommands (root -> mid -> leaf), each with its own default action.
     let mid: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "mid", "Mid command.")
-    let _ = cli.arg(mut s, mid, "mid_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "mid-flag" },
+    let _ = cli.arg(mut s, mid, "mid_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "mid-flag" },
         help: "Mid flag.",
     })
     let def1: cli.CmdId = cli.default_sub(mut s, mid, "Mid default.")
-    let _ = cli.arg(mut s, def1, "def1_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "def1-flag" },
+    let _ = cli.arg(mut s, def1, "def1_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "def1-flag" },
         help: "Mid default flag.",
     })
     let leaf: cli.CmdId = cli.sub(mut s, mid, "leaf", "Leaf command.")
-    let _ = cli.arg(mut s, leaf, "leaf_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "leaf-flag" },
+    let _ = cli.arg(mut s, leaf, "leaf_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "leaf-flag" },
         help: "Leaf flag.",
     })
     let def2: cli.CmdId = cli.default_sub(mut s, leaf, "Leaf default.")
-    let _ = cli.arg(mut s, def2, "def2_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "def2-flag" },
+    let _ = cli.arg(mut s, def2, "def2_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "def2-flag" },
         help: "Leaf default flag.",
     })
 
-    // 1. Root help: includes root + def0 options, version, and no Global Options.
-    let root_long: str = cli.help(s, cli.ROOT_CMD, cli.HelpLevel.Long)
-    let root_all: str = cli.help(s, cli.ROOT_CMD, cli.HelpLevel.All)
+    let root_long: str = cli.help(s, cli.ROOT_CMD, .Long)
+    let root_all: str = cli.help(s, cli.ROOT_CMD, .All)
     assert root_long.contains("--root-flag") && root_long.contains("--def0-flag")
     assert root_long.contains("-h, --help") && root_long.contains("-V, --version")
     assert !root_long.contains("Global Options:")
     assert root_all.contains("--root-secret") && root_all.contains("--def0-secret")
     assert accepts_argv(s, ["--root-flag", "--def0-flag", "--root-secret", "--def0-secret"])
 
-    // 2. Sibling subcommand `fmt`: accepts --root-flag, --root-secret, --fmt-flag; refuses def0.
-    let fmt_long: str = cli.help(s, fmt, cli.HelpLevel.Long)
-    let fmt_all: str = cli.help(s, fmt, cli.HelpLevel.All)
+    let fmt_long: str = cli.help(s, fmt, .Long)
+    let fmt_all: str = cli.help(s, fmt, .All)
     assert fmt_long.contains("--fmt-flag") && fmt_long.contains("Global Options:")
     assert fmt_long.contains("--root-flag") && !fmt_long.contains("--def0-flag")
     assert fmt_long.contains("-h, --help") && !fmt_long.contains("--version")
@@ -442,22 +437,19 @@ test "subcommand help matches parser across default actions, nested subcommands,
     assert !accepts_argv(s, ["--def0-flag", "fmt"])
     assert !accepts_argv(s, ["fmt", "--def0-secret"])
 
-    // 3. Nested subcommand `mid`: lists its own + def1 locally, root globally, never def0.
-    let mid_long: str = cli.help(s, mid, cli.HelpLevel.Long)
+    let mid_long: str = cli.help(s, mid, .Long)
     assert mid_long.contains("--mid-flag") && mid_long.contains("--def1-flag")
     assert mid_long.contains("--root-flag") && !mid_long.contains("--def0-flag")
     assert accepts_argv(s, ["mid", "--root-flag", "--mid-flag", "--def1-flag"])
     assert !accepts_argv(s, ["mid", "--def0-flag"])
 
-    // 4. Two-level nested `mid leaf`: lists leaf + def2 locally, root + mid globally, never def0/def1.
-    let leaf_long: str = cli.help(s, leaf, cli.HelpLevel.Long)
-    let leaf_all: str = cli.help(s, leaf, cli.HelpLevel.All)
+    let leaf_long: str = cli.help(s, leaf, .Long)
+    let leaf_all: str = cli.help(s, leaf, .All)
     assert leaf_long.contains("--leaf-flag") && leaf_long.contains("--def2-flag")
     assert leaf_long.contains("Global Options:")
     assert leaf_long.contains("--root-flag") && leaf_long.contains("--mid-flag")
     assert !leaf_long.contains("--def0-flag") && !leaf_long.contains("--def1-flag")
     assert !leaf_all.contains("--def0-secret")
-    // Root-first ordering inside Global Options: --root-flag precedes --mid-flag.
     let rb: [u8] = leaf_long
     let p_root: u64 = std.bytes.find(rb, 0u64, rb.len(), b"--root-flag")
     let p_mid: u64 = std.bytes.find(rb, 0u64, rb.len(), b"--mid-flag")
@@ -466,14 +458,13 @@ test "subcommand help matches parser across default actions, nested subcommands,
     assert !accepts_argv(s, ["mid", "leaf", "--def0-flag"])
     assert !accepts_argv(s, ["mid", "leaf", "--def1-flag"])
 
-    // 5. Subcommand nested *under* def0: inherits BOTH root and def0 (real ancestors).
     let under: cli.CmdId = cli.sub(mut s, def0, "under", "Under default.")
-    let _ = cli.arg(mut s, under, "under_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "under-flag" },
+    let _ = cli.arg(mut s, under, "under_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "under-flag" },
         help: "Under local flag.",
     })
-    let under_long: str = cli.help(s, under, cli.HelpLevel.Long)
-    let under_all: str = cli.help(s, under, cli.HelpLevel.All)
+    let under_long: str = cli.help(s, under, .Long)
+    let under_all: str = cli.help(s, under, .All)
     assert under_long.contains("--under-flag") && under_long.contains("Global Options:")
     assert under_long.contains("--root-flag") && under_long.contains("--def0-flag")
     assert under_all.contains("--root-secret") && under_all.contains("--def0-secret")
@@ -481,83 +472,141 @@ test "subcommand help matches parser across default actions, nested subcommands,
     assert accepts_argv(s, [".", "under", "--root-secret", "--def0-secret"])
 }
 
+test "ancestor option outranks child default_sub option in both help and parser" {
+    let s: cli.Spec = cli.root("app", "Root.")
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "mode", .Maybe, cli.Attrs {
+        role: .Option { long: "mode", value_name: "VALUE" },
+        help: "Root mode value.",
+    })
+    let child: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "child", "Child.")
+    let child_def: cli.CmdId = cli.default_sub(mut s, child, "Child default.")
+    let _ = cli.arg(mut s, child_def, "mode", .Flag, cli.Attrs {
+        role: .Flag { long: "mode" },
+        help: "Default bool mode.",
+    })
+
+    // Parser resolves child -> root -> child_def, so root's `--mode <VALUE>` wins.
+    let m: cli.Matches = cli.matches(s.clone(), ["child", "--mode", "fast"])?
+    assert cli.texts(m, cli.ROOT_CMD, "mode") == ["fast"]
+    assert cli.texts(m, child_def, "mode").is_empty()
+    assert !accepts_argv(s, ["child", "--mode"])
+
+    let child_h: str = cli.help(s, child, .Long)
+    assert child_h.contains("Global Options:")
+    assert child_h.contains("--mode <VALUE>") && child_h.contains("Root mode value.")
+    assert !child_h.contains("Default bool mode.")
+    assert count_substr(child_h, "--mode") == 1u64
+
+    // A flag declared directly on a subcommand still beats the ancestor.
+    let direct: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "direct", "Direct.")
+    let _ = cli.arg(mut s, direct, "mode", .Flag, cli.Attrs {
+        role: .Flag { long: "mode" },
+        help: "Direct bool mode.",
+    })
+    let md: cli.Matches = cli.matches(s.clone(), ["direct", "--mode"])?
+    assert cli.texts(md, direct, "mode").len() == 1
+    let direct_h: str = cli.help(s, direct, .Long)
+    assert direct_h.contains("Direct bool mode.") && !direct_h.contains("Root mode value.")
+}
+
 test "hidden default-action option does not trigger --help-all tip on sibling subcommand" {
     let s: cli.Spec = cli.root("app", "Root.")
     let def: cli.CmdId = cli.default_sub(mut s, cli.ROOT_CMD, "Default.")
-    let _ = cli.arg(mut s, def, "secret", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "secret" },
+    let _ = cli.arg(mut s, def, "secret", .Flag, cli.Attrs {
+        role: .Flag { long: "secret" },
         help: "Hidden default flag.",
         hidden: true,
     })
     let sub: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "fmt", "Fmt.")
-    assert cli.help(s, cli.ROOT_CMD, cli.HelpLevel.Long).contains("--help-all")
-    let sub_long: str = cli.help(s, sub, cli.HelpLevel.Long)
+    assert cli.help(s, cli.ROOT_CMD, .Long).contains("--help-all")
+    let sub_long: str = cli.help(s, sub, .Long)
     assert !sub_long.contains("--help-all")
-    assert !cli.help(s, sub, cli.HelpLevel.All).contains("--secret")
+    assert !cli.help(s, sub, .All).contains("--secret")
 }
 
 test "chained default actions show all default options on root and inherit into nested child, not sibling" {
     let s: cli.Spec = cli.root("app", "Root.")
-    let _ = cli.arg(mut s, cli.ROOT_CMD, "color", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "color" },
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "color", .Flag, cli.Attrs {
+        role: .Flag { long: "color" },
         help: "Root color.",
     })
     let d1: cli.CmdId = cli.default_sub(mut s, cli.ROOT_CMD, "D1.")
-    let _ = cli.arg(mut s, d1, "d1_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "d1-flag" },
+    let _ = cli.arg(mut s, d1, "d1_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "d1-flag" },
         help: "D1 flag.",
     })
-    let _ = cli.arg(mut s, d1, "first", cli.Kind.Maybe, cli.Attrs {
-        role: cli.ArgRole.Positional { value_name: "FIRST" },
+    let _ = cli.arg(mut s, d1, "first", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "FIRST" },
     })
     let d2: cli.CmdId = cli.default_sub(mut s, d1, "D2.")
-    let _ = cli.arg(mut s, d2, "d2_flag", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "d2-flag" },
+    let _ = cli.arg(mut s, d2, "d2_flag", .Flag, cli.Attrs {
+        role: .Flag { long: "d2-flag" },
         help: "D2 flag.",
     })
-    // Override root's --color on d2 to check closest-ancestor shadowing under default chain.
-    let _ = cli.arg(mut s, d2, "color", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { long: "color" },
+    let _ = cli.arg(mut s, d2, "color", .Flag, cli.Attrs {
+        role: .Flag { long: "color" },
         help: "D2 color.",
     })
-    let _ = cli.arg(mut s, d2, "second", cli.Kind.Maybe, cli.Attrs {
-        role: cli.ArgRole.Positional { value_name: "SECOND" },
+    let _ = cli.arg(mut s, d2, "second", .Maybe, cli.Attrs {
+        role: .Positional { value_name: "SECOND" },
     })
     let sib: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "sib", "Sibling.")
 
-    let root_h: str = cli.help(s, cli.ROOT_CMD, cli.HelpLevel.Long)
+    // On root, root's own `--color` outranks d2's `--color`.
+    let root_h: str = cli.help(s, cli.ROOT_CMD, .Long)
     assert root_h.contains("--d1-flag") && root_h.contains("--d2-flag")
-    assert accepts_argv(s, ["--color", "--d1-flag", "--d2-flag"])
+    assert root_h.contains("Root color.") && !root_h.contains("D2 color.")
+    assert count_substr(root_h, "--color") == 1u64
+    let m_root: cli.Matches = cli.matches(s.clone(), ["--color", "--d1-flag", "--d2-flag"])?
+    assert cli.texts(m_root, cli.ROOT_CMD, "color").len() == 1
+    assert cli.texts(m_root, d2, "color").is_empty()
 
-    let sib_h: str = cli.help(s, sib, cli.HelpLevel.Long)
+    let sib_h: str = cli.help(s, sib, .Long)
     assert sib_h.contains("Root color.") && !sib_h.contains("D2 color.")
     assert !sib_h.contains("--d1-flag") && !sib_h.contains("--d2-flag")
     assert accepts_argv(s, ["sib", "--color"])
     assert !accepts_argv(s, ["sib", "--d1-flag"]) && !accepts_argv(s, ["sib", "--d2-flag"])
 
+    // Under d2, d2 is a closer ancestor than root so d2's `--color` wins.
     let deep: cli.CmdId = cli.sub(mut s, d2, "deep", "Deep child.")
-    let deep_h: str = cli.help(s, deep, cli.HelpLevel.Long)
+    let deep_h: str = cli.help(s, deep, .Long)
     assert deep_h.contains("Global Options:")
     assert deep_h.contains("--d1-flag") && deep_h.contains("--d2-flag")
     assert deep_h.contains("D2 color.") && !deep_h.contains("Root color.")
-    assert accepts_argv(s, ["a", "b", "deep", "--color", "--d1-flag", "--d2-flag"])
+    let m_deep: cli.Matches = cli.matches(s.clone(), ["a", "b", "deep", "--color", "--d1-flag", "--d2-flag"])?
+    assert cli.texts(m_deep, d2, "color").len() == 1
+    assert cli.texts(m_deep, cli.ROOT_CMD, "color").is_empty()
 }
 
-test "default action shadowing -h/--help suppresses builtins on root and its child, not on sibling" {
-    let s: cli.Spec = cli.root("app", "Root.")
+test "default action shadowing -h, --help, and -V suppresses builtins on root and its child, not on sibling" {
+    let s: cli.Spec = cli.with_version(cli.root("app", "Root."), "app 1.0")
     let def: cli.CmdId = cli.default_sub(mut s, cli.ROOT_CMD, "Default.")
-    let _ = cli.arg(mut s, def, "human", cli.Kind.Flag, cli.Attrs {
-        role: cli.ArgRole.Flag { short: "h", long: "human" },
+    let _ = cli.arg(mut s, def, "human", .Flag, cli.Attrs {
+        role: .Flag { short: "h", long: "human" },
         help: "Human output.",
+    })
+    let _ = cli.arg(mut s, def, "guide", .Flag, cli.Attrs {
+        role: .Flag { long: "guide", aliases: ["--help"] },
+        help: "Guide text.",
+    })
+    let _ = cli.arg(mut s, def, "verbose", .Flag, cli.Attrs {
+        role: .Flag { short: "V", long: "verbose" },
+        help: "Verbose output.",
     })
     let sib: cli.CmdId = cli.sub(mut s, cli.ROOT_CMD, "sib", "Sibling.")
     let under: cli.CmdId = cli.sub(mut s, def, "under", "Under.")
 
-    let root_h: str = cli.help(s, cli.ROOT_CMD, cli.HelpLevel.Long)
-    assert !root_h.contains("-h, --help") && root_h.contains("      --help   Print help\n")
-    let sib_h: str = cli.help(s, sib, cli.HelpLevel.Long)
-    assert sib_h.contains("-h, --help  Print help\n") && !sib_h.contains("--human")
-    let under_h: str = cli.help(s, under, cli.HelpLevel.Long)
-    assert !under_h.contains("-h, --help") && under_h.contains("      --help  Print help\n")
-    assert under_h.contains("-h, --human")
+    let root_h: str = cli.help(s, cli.ROOT_CMD, .Long)
+    assert !root_h.contains("Print help")
+    assert !root_h.contains("-V, --version")
+    assert root_h.contains("      --version") && root_h.contains("Print version\n")
+
+    let sib_h: str = cli.help(s, sib, .Long)
+    assert sib_h.contains("-h, --help  Print help\n")
+    assert !sib_h.contains("--human") && !sib_h.contains("--guide") && !sib_h.contains("--verbose")
+    assert !sib_h.contains("Print version")
+
+    let under_h: str = cli.help(s, under, .Long)
+    assert !under_h.contains("Print help") && !under_h.contains("Print version")
+    assert under_h.contains("-h, --human") && under_h.contains("--guide, --help") && under_h.contains("-V, --verbose")
 }
