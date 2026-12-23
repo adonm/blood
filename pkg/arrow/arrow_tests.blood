@@ -4824,3 +4824,459 @@ test "align_up, finish_as width, FlatBuffers object bounds, and schema features"
     } catch { e => Result.Err(e) }
     assert r_mixed is .Err(.UnsupportedType)
 }
+
+test "IPC binary rebase/trim, dictionary value types and nesting, and layout bounds" {
+    let lz4_opts: IpcWriteOptions = IpcWriteOptions { alignment: 8u64, compression: IpcCompression.Lz4Frame }
+
+    // 1. 0-row Utf8/LargeUtf8 with offsets[0] != 0 and leftover data must rebase offsets.
+    let z_off: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    z_off.push_u32_le(4u32)
+    let z_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    z_data.push_str("abcd")
+    let z_schema: Schema = Schema.new([Field.new("s", DataType.Utf8, false)])
+    let z_batch: RecordBatch = RecordBatch.new(z_schema.clone(), [Array.Binary(BinaryArray.from_parts(
+        BinaryKind.Utf8,
+        Buffer.from_bytes(move z_off),
+        Buffer.from_bytes(move z_data),
+        NullBuffer.none(0u64),
+        0u64,
+        0u64,
+    )?)])?
+    let z_wire: std.bytes.Bytes = write_stream(z_schema, [move z_batch])?
+    let (_, z_bs): (Schema, Vec<RecordBatch>) = read_stream(z_wire.view_of())?
+    assert z_bs.len() == 1u64 && z_bs[0u64].num_rows() == 0u64
+    let z_sr: StreamReader = StreamReader.new(z_wire.view_of())?
+    let .Some(z_layout) = z_sr.next_layout(z_wire.view_of())? else { assert false; return }
+    assert z_layout.column_span(0u64).buf1_len == 4u64
+    assert z_layout.column_span(0u64).buf2_len == 0u64
+    let z_off_start: u64 = z_layout.column_span(0u64).buf1_start
+    assert std.bytes.load_i32_le(z_wire.view_of(), z_off_start) == 0i32
+
+    let zc_off: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    zc_off.push_u32_le(4u32)
+    let zc_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    zc_data.push_str("abcd")
+    let zc_schema: Schema = Schema.new([Field.new("s", DataType.Utf8, false)])
+    let zc_batch: RecordBatch = RecordBatch.new(zc_schema.clone(), [Array.Binary(BinaryArray.from_parts(
+        BinaryKind.Utf8,
+        Buffer.from_bytes(move zc_off),
+        Buffer.from_bytes(move zc_data),
+        NullBuffer.none(0u64),
+        0u64,
+        0u64,
+    )?)])?
+    let zc_wire: std.bytes.Bytes = write_stream_with(zc_schema, [move zc_batch], lz4_opts)?
+    let (_, zc_bs): (Schema, Vec<RecordBatch>) = read_stream(zc_wire.view_of())?
+    assert zc_bs.len() == 1u64 && zc_bs[0u64].num_rows() == 0u64
+
+    let zl_off: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    zl_off.push_u64_le(4u64)
+    let zl_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    zl_data.push_str("abcd")
+    let zl_schema: Schema = Schema.new([Field.new("s", DataType.LargeUtf8, false)])
+    let zl_batch: RecordBatch = RecordBatch.new(zl_schema.clone(), [Array.Binary(BinaryArray.from_parts(
+        BinaryKind.LargeUtf8,
+        Buffer.from_bytes(move zl_off),
+        Buffer.from_bytes(move zl_data),
+        NullBuffer.none(0u64),
+        0u64,
+        0u64,
+    )?)])?
+    let zl_wire: std.bytes.Bytes = write_stream(zl_schema, [move zl_batch])?
+    let (_, zl_bs): (Schema, Vec<RecordBatch>) = read_stream(zl_wire.view_of())?
+    assert zl_bs.len() == 1u64 && zl_bs[0u64].num_rows() == 0u64
+    let zl_sr: StreamReader = StreamReader.new(zl_wire.view_of())?
+    let .Some(zl_layout) = zl_sr.next_layout(zl_wire.view_of())? else { assert false; return }
+    assert zl_layout.column_span(0u64).buf1_len == 8u64
+    assert zl_layout.column_span(0u64).buf2_len == 0u64
+    let zl_off_start: u64 = zl_layout.column_span(0u64).buf1_start
+    assert std.bytes.load_i64_le(zl_wire.view_of(), zl_off_start) == 0i64
+
+    let zlc_off: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    zlc_off.push_u64_le(4u64)
+    let zlc_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    zlc_data.push_str("abcd")
+    let zlc_schema: Schema = Schema.new([Field.new("s", DataType.LargeUtf8, false)])
+    let zlc_batch: RecordBatch = RecordBatch.new(zlc_schema.clone(), [Array.Binary(BinaryArray.from_parts(
+        BinaryKind.LargeUtf8,
+        Buffer.from_bytes(move zlc_off),
+        Buffer.from_bytes(move zlc_data),
+        NullBuffer.none(0u64),
+        0u64,
+        0u64,
+    )?)])?
+    let zlc_wire: std.bytes.Bytes = write_stream_with(zlc_schema, [move zlc_batch], lz4_opts)?
+    let (_, zlc_bs): (Schema, Vec<RecordBatch>) = read_stream(zlc_wire.view_of())?
+    assert zlc_bs.len() == 1u64 && zlc_bs[0u64].num_rows() == 0u64
+
+    // 2. Compressed BinaryArray with offset==0 and unreferenced leading/trailing bytes trims
+    // to the exact same bytes as the clean array.
+    let tr_schema: Schema = Schema.new([Field.new("s", DataType.Utf8, false)])
+    let clean_off: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    clean_off.push_u32_le(0u32)
+    clean_off.push_u32_le(2u32)
+    let clean_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    clean_data.push_str("hi")
+    let clean_batch: RecordBatch = RecordBatch.new(tr_schema.clone(), [Array.Binary(BinaryArray.from_parts(
+        BinaryKind.Utf8,
+        Buffer.from_bytes(move clean_off),
+        Buffer.from_bytes(move clean_data),
+        NullBuffer.none(1u64),
+        0u64,
+        1u64,
+    )?)])?
+    let clean_wire: std.bytes.Bytes = write_stream_with(tr_schema, [move clean_batch], lz4_opts)?
+
+    let d1_off: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    d1_off.push_u32_le(3u32)
+    d1_off.push_u32_le(5u32)
+    let d1_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(21u64)
+    d1_data.push_str("xxxhiyyyyyyyyyyyyyyyy")
+    let d1_batch: RecordBatch = RecordBatch.new(tr_schema.clone(), [Array.Binary(BinaryArray.from_parts(
+        BinaryKind.Utf8,
+        Buffer.from_bytes(move d1_off),
+        Buffer.from_bytes(move d1_data),
+        NullBuffer.none(1u64),
+        0u64,
+        1u64,
+    )?)])?
+    let d1_wire: std.bytes.Bytes = write_stream_with(tr_schema, [move d1_batch], lz4_opts)?
+    let (_, d1_bs): (Schema, Vec<RecordBatch>) = read_stream(d1_wire.view_of())?
+    assert d1_bs.len() == 1u64 && d1_bs[0u64].num_rows() == 1u64
+    if d1_bs[0u64].column(0u64) is .Binary(d1_bin) {
+        assert d1_bin.get_str(0u64)? == .Some("hi")
+    } else { assert false }
+    let d1_sr: StreamReader = StreamReader.new(d1_wire.view_of())?
+    let got_d1: Option<RecordBatch> = d1_sr.next_batch(d1_wire.view_of())?
+    let .Some(d1_got) = got_d1 else { assert false; return }
+    assert d1_got.num_rows() == 1u64
+    if d1_got.column(0u64) is .Binary(d1_got_bin) {
+        assert d1_got_bin.get_str(0u64)? == .Some("hi")
+    } else { assert false }
+    assert d1_wire.view_of().eq(clean_wire.view_of())
+
+    let d2_off: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    d2_off.push_u32_le(0u32)
+    d2_off.push_u32_le(2u32)
+    let d2_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    d2_data.push_str("hiyyyyyyyyyyyyyyyy")
+    let d2_batch: RecordBatch = RecordBatch.new(tr_schema.clone(), [Array.Binary(BinaryArray.from_parts(
+        BinaryKind.Utf8,
+        Buffer.from_bytes(move d2_off),
+        Buffer.from_bytes(move d2_data),
+        NullBuffer.none(1u64),
+        0u64,
+        1u64,
+    )?)])?
+    let d2_wire: std.bytes.Bytes = write_stream_with(tr_schema, [move d2_batch], lz4_opts)?
+    let (_, d2_bs): (Schema, Vec<RecordBatch>) = read_stream(d2_wire.view_of())?
+    assert d2_bs.len() == 1u64 && d2_bs[0u64].num_rows() == 1u64
+    if d2_bs[0u64].column(0u64) is .Binary(d2_bin) {
+        assert d2_bin.get_str(0u64)? == .Some("hi")
+    } else { assert false }
+    assert d2_wire.view_of().eq(clean_wire.view_of())
+
+    // 3. Schema.validate rejects conflicting dict_id value types and direct dict-of-dict.
+    let conflict_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Int32),
+        ordered: false,
+    }
+    let date_conflict_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Date32),
+        ordered: false,
+    }
+    let conflict_schema: Schema = Schema.new([
+        Field.new_dict("a", move conflict_dt, true, 7i64),
+        Field.new_dict("b", move date_conflict_dt, true, 7i64),
+    ])
+    let r_dict_conflict: Result<bool, Error> = try {
+        conflict_schema.validate()?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_dict_conflict is .Err(.InvalidSchema)
+
+    let key_i8_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int8,
+        value_type: Box.new(DataType.Utf8),
+        ordered: false,
+    }
+    let key_i32_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Utf8),
+        ordered: false,
+    }
+    let same_value_schema: Schema = Schema.new([
+        Field.new_dict("a", move key_i8_dt, true, 7i64),
+        Field.new_dict("b", move key_i32_dt, true, 7i64),
+    ])
+    let r_same_value: Result<bool, Error> = try {
+        same_value_schema.validate()?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_same_value is .Ok(true)
+
+    let nested_dict_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Dictionary {
+            key_type: DictKeyType.Int32,
+            value_type: Box.new(DataType.Utf8),
+            ordered: false,
+        }),
+        ordered: false,
+    }
+    let nested_dict_schema: Schema = Schema.new([Field.new_dict("d", move nested_dict_dt, true, 1i64)])
+    let r_nested_dict: Result<bool, Error> = try {
+        nested_dict_schema.validate()?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_nested_dict is .Err(.UnsupportedType)
+
+    // 4. Dictionary value_type mismatch (identical raw bytes) fails closed under ForbidReplacement.
+    let dict_i32_schema: Schema = Schema.new([Field.new_dict("d", DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Int32),
+        ordered: false,
+    }, true, 5i64)])
+    let dict_date_schema: Schema = Schema.new([Field.new_dict("d", DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Date32),
+        ordered: false,
+    }, true, 5i64)])
+
+    let key_bld_a: Int32Builder = Int32Builder.with_capacity(1u64)
+    key_bld_a.append(0i32)
+    let key_arr_a: PrimitiveArray = match key_bld_a.finish() {
+        .Primitive(p) => move p
+        _ => { assert false; return }
+    }
+    let dict_col_a: Array = Array.Dictionary(DictionaryArray.from_parts(
+        DictKeyType.Int32,
+        false,
+        move key_arr_a,
+        Array.from_i32s([1i32]),
+    )?)
+    let batch_a: RecordBatch = RecordBatch.new(dict_i32_schema.clone(), [move dict_col_a])?
+
+    let d32_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    d32_raw.push_u32_le(1u32)
+    let dict_vals_date: Array = Array.Primitive(PrimitiveArray.from_parts(
+        DataType.Date32,
+        Buffer.from_bytes(move d32_raw),
+        NullBuffer.none(1u64),
+        0u64,
+        1u64,
+    )?)
+    let key_bld_b: Int32Builder = Int32Builder.with_capacity(1u64)
+    key_bld_b.append(0i32)
+    let key_arr_b: PrimitiveArray = match key_bld_b.finish() {
+        .Primitive(p) => move p
+        _ => { assert false; return }
+    }
+    let dict_col_b: Array = Array.Dictionary(DictionaryArray.from_parts(
+        DictKeyType.Int32,
+        false,
+        move key_arr_b,
+        move dict_vals_date,
+    )?)
+    let batch_b: RecordBatch = RecordBatch.new(dict_date_schema.clone(), [move dict_col_b])?
+
+    let key_bld_c: Int32Builder = Int32Builder.with_capacity(1u64)
+    key_bld_c.append(0i32)
+    let key_arr_c: PrimitiveArray = match key_bld_c.finish() {
+        .Primitive(p) => move p
+        _ => { assert false; return }
+    }
+    let dict_col_c: Array = Array.Dictionary(DictionaryArray.from_parts(
+        DictKeyType.Int32,
+        false,
+        move key_arr_c,
+        Array.from_i32s([1i32]),
+    )?)
+    let batch_c: RecordBatch = RecordBatch.new(dict_i32_schema.clone(), [move dict_col_c])?
+
+    let dict_opts: IpcWriteOptions = IpcWriteOptions {}
+    let dict_scratch: IpcCompressScratch = IpcCompressScratch.new()
+    let dict_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let dict_blocks: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let emitted: Vec<EmittedDict> = Vec.with_capacity(4u64)
+    write_batch_dictionaries_with(
+        mut dict_out,
+        batch_a,
+        dict_opts,
+        DictionaryPolicy.ForbidReplacement,
+        mut dict_scratch,
+        mut dict_blocks,
+        mut emitted,
+    )?
+    let dict_out_first: u64 = dict_out.len()
+    assert emitted.len() == 1u64
+    assert emitted[0u64].value_type == DataType.Int32
+    let r_dict_dt_conflict: Result<bool, Error> = try {
+        write_batch_dictionaries_with(
+            mut dict_out,
+            batch_b,
+            dict_opts,
+            DictionaryPolicy.ForbidReplacement,
+            mut dict_scratch,
+            mut dict_blocks,
+            mut emitted,
+        )?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_dict_dt_conflict is .Err(.InvalidBatch)
+    assert dict_out.len() == dict_out_first
+    let emitted_before: u64 = emitted.len()
+    write_batch_dictionaries_with(
+        mut dict_out,
+        batch_c,
+        dict_opts,
+        DictionaryPolicy.ForbidReplacement,
+        mut dict_scratch,
+        mut dict_blocks,
+        mut emitted,
+    )?
+    assert dict_out.len() == dict_out_first
+    assert emitted.len() == emitted_before
+
+    // 5. Nested dictionary inside Dictionary.values (Struct child) round-trips via post-order IDs.
+    let nested_inner_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Utf8),
+        ordered: false,
+    }
+    let nested_inner_field: Field = Field.new("inner", move nested_inner_dt, true)
+    let nested_struct_fields: Vec<Field> = [move nested_inner_field]
+    let nested_outer_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Struct { fields: nested_struct_fields.clone() }),
+        ordered: false,
+    }
+    let nested_schema: Schema = Schema.new([Field.new("outer", move nested_outer_dt, true)])
+    let inner_key_bld: Int32Builder = Int32Builder.with_capacity(1u64)
+    inner_key_bld.append(0i32)
+    let inner_keys: PrimitiveArray = match inner_key_bld.finish() {
+        .Primitive(p) => move p
+        _ => { assert false; return }
+    }
+    let inner_col: Array = Array.Dictionary(DictionaryArray.from_parts(
+        DictKeyType.Int32,
+        false,
+        move inner_keys,
+        Array.from_strs(["a"])?,
+    )?)
+    let struct_vals: Array = Array.Struct(StructArray.from_parts(
+        nested_struct_fields.clone(),
+        [move inner_col],
+        NullBuffer.none(1u64),
+        1u64,
+    )?)
+    let outer_key_bld: Int32Builder = Int32Builder.with_capacity(1u64)
+    outer_key_bld.append(0i32)
+    let outer_keys: PrimitiveArray = match outer_key_bld.finish() {
+        .Primitive(p) => move p
+        _ => { assert false; return }
+    }
+    let outer_col: Array = Array.Dictionary(DictionaryArray.from_parts(
+        DictKeyType.Int32,
+        false,
+        move outer_keys,
+        move struct_vals,
+    )?)
+    let nested_batch: RecordBatch = RecordBatch.new(nested_schema.clone(), [move outer_col])?
+    let nested_wire: std.bytes.Bytes = write_stream(nested_schema, [move nested_batch])?
+    let (_, nested_bs): (Schema, Vec<RecordBatch>) = read_stream(nested_wire.view_of())?
+    assert nested_bs.len() == 1u64 && nested_bs[0u64].num_rows() == 1u64
+    if nested_bs[0u64].column(0u64) is .Dictionary(outer_dec) {
+        assert outer_dec.key_index(0u64) == 0u64
+        if outer_dec.values() is .Struct(outer_struct) {
+            assert outer_struct.len() == 1u64
+            if outer_struct.column(0u64) is .Dictionary(inner_dec) {
+                assert inner_dec.key_index(0u64) == 0u64
+                if inner_dec.values() is .Binary(inner_str) {
+                    assert inner_str.get_str(inner_dec.key_index(0u64))? == .Some("a")
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+
+    // 6. decode_batch_layout_ipc bounds, invalid FixedSizeBinary, and shared Null validation.
+    let plain_schema: Schema = Schema.new([Field.new("x", DataType.Int32, false)])
+    let plain_batch: RecordBatch = RecordBatch.new(plain_schema.clone(), [Array.from_i32s([1i32, 2i32])])?
+    let plain_wire: std.bytes.Bytes = write_stream(plain_schema, [move plain_batch])?
+    let .Some(plain_sch_msg) = parse_encapsulated_message(plain_wire.view_of(), 0u64, IpcReadOptions {})? else { assert false; return }
+    let .Some(plain_rb_msg) = parse_encapsulated_message(plain_wire.view_of(), plain_sch_msg.next_pos, IpcReadOptions {})? else { assert false; return }
+    let plain_rb_root: FbTable = FbTable.root(plain_wire.view_range(plain_rb_msg.fb_start, plain_rb_msg.fb_start + plain_rb_msg.fb_len))?
+    let .Some(plain_rb_tbl) = plain_rb_root.get_table(8u64)? else { assert false; return }
+    let plain_rb_view: [u8] = plain_wire.view_range(0u64, plain_rb_msg.next_pos)
+    let r_layout_oob: Result<bool, Error> = try {
+        let _ = decode_batch_layout_ipc(plain_schema, plain_rb_tbl, plain_rb_view, plain_rb_msg.body_start, plain_rb_msg.body_len + 1u64)?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_layout_oob is .Err(.UnexpectedEof)
+    let r_layout_ov: Result<bool, Error> = try {
+        let _ = decode_batch_layout_ipc(plain_schema, plain_rb_tbl, plain_rb_view, std.u64.MAX, 1u64)?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_layout_ov is .Err(.IntegerOverflow)
+    let bad_fsb_schema: Schema = Schema.new([Field.new("b", DataType.FixedSizeBinary { byte_width: -1i32 }, true)])
+    let r_layout_bad_schema: Result<bool, Error> = try {
+        let _ = decode_batch_layout_ipc(bad_fsb_schema, plain_rb_tbl, plain_rb_view, plain_rb_msg.body_start, plain_rb_msg.body_len)?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_layout_bad_schema is .Err(.InvalidSchema)
+
+    let null_opt_schema: Schema = Schema.new([Field.new("n", DataType.Null, true)])
+    let null_batch: RecordBatch = RecordBatch.new(null_opt_schema.clone(), [Array.Null(NullArray.new(2u64))])?
+    let null_wire: std.bytes.Bytes = write_stream(null_opt_schema, [move null_batch])?
+    let .Some(null_sch_msg) = parse_encapsulated_message(null_wire.view_of(), 0u64, IpcReadOptions {})? else { assert false; return }
+    let .Some(null_rb_msg) = parse_encapsulated_message(null_wire.view_of(), null_sch_msg.next_pos, IpcReadOptions {})? else { assert false; return }
+    let null_rb_root: FbTable = FbTable.root(null_wire.view_range(null_rb_msg.fb_start, null_rb_msg.fb_start + null_rb_msg.fb_len))?
+    let .Some(null_rb_tbl) = null_rb_root.get_table(8u64)? else { assert false; return }
+    let null_rb_view: [u8] = null_wire.view_range(0u64, null_rb_msg.next_pos)
+    let null_req_schema: Schema = Schema.new([Field.new("n", DataType.Null, false)])
+    let r_null_layout: Result<bool, Error> = try {
+        let _ = decode_batch_layout_ipc(null_req_schema, null_rb_tbl, null_rb_view, null_rb_msg.body_start, null_rb_msg.body_len)?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_null_layout is .Err(.NullabilityViolation)
+    let null_body: [u8] = null_rb_view[null_rb_msg.body_start..null_rb_msg.next_pos]
+    let null_scratch: IpcDecompressScratch = IpcDecompressScratch.new()
+    let null_dicts: Vec<DictEntry> = []
+    let r_null_owned: Result<bool, Error> = try {
+        let _ = decode_record_batch_ipc(
+            null_req_schema,
+            null_rb_tbl,
+            null_body,
+            IpcReadOptions {},
+            mut null_scratch,
+            null_dicts.view_of(),
+        )?
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    assert r_null_owned is .Err(.NullabilityViolation)
+
+    let null_zero_schema: Schema = Schema.new([Field.new("n", DataType.Null, false)])
+    let null_zero_batch: RecordBatch = RecordBatch.new_empty(null_zero_schema.clone())?
+    let null_zero_wire: std.bytes.Bytes = write_stream(null_zero_schema, [move null_zero_batch])?
+    let .Some(nz_sch_msg) = parse_encapsulated_message(null_zero_wire.view_of(), 0u64, IpcReadOptions {})? else { assert false; return }
+    let .Some(nz_rb_msg) = parse_encapsulated_message(null_zero_wire.view_of(), nz_sch_msg.next_pos, IpcReadOptions {})? else { assert false; return }
+    let nz_rb_root: FbTable = FbTable.root(null_zero_wire.view_range(nz_rb_msg.fb_start, nz_rb_msg.fb_start + nz_rb_msg.fb_len))?
+    let .Some(nz_rb_tbl) = nz_rb_root.get_table(8u64)? else { assert false; return }
+    let nz_rb_view: [u8] = null_zero_wire.view_range(0u64, nz_rb_msg.next_pos)
+    let nz_layout: BatchLayout = decode_batch_layout_ipc(null_zero_schema, nz_rb_tbl, nz_rb_view, nz_rb_msg.body_start, nz_rb_msg.body_len)?
+    assert nz_layout.num_rows() == 0u64
+    let nz_body: [u8] = nz_rb_view[nz_rb_msg.body_start..nz_rb_msg.next_pos]
+    let nz_scratch: IpcDecompressScratch = IpcDecompressScratch.new()
+    let nz_dicts: Vec<DictEntry> = []
+    let nz_batch: RecordBatch = decode_record_batch_ipc(
+        null_zero_schema,
+        nz_rb_tbl,
+        nz_body,
+        IpcReadOptions {},
+        mut nz_scratch,
+        nz_dicts.view_of(),
+    )?
+    assert nz_batch.num_rows() == 0u64
+}

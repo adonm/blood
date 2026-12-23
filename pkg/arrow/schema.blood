@@ -201,15 +201,59 @@ pub fn DataType.validate(dt: DataType, depth: u64) fails { Error } {
             }
         }
         .Dictionary { value_type, .. } => {
+            if value_type.view() is .Dictionary { .. } {
+                fail Error.UnsupportedType
+            }
             value_type.view().validate(depth + 1u64)?
         }
         _ => ()
     }
 }
 
-/// Validate every field in `s`.
+priv fn validate_dt_dict_ids(dt: DataType, mut seen: Map<i64, DataType>, depth: u64) fails { Error } {
+    if depth > MAX_NESTING_DEPTH {
+        fail Error.DepthLimit
+    }
+    match dt {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+            validate_field_dict_ids(item.view(), mut seen, depth + 1u64)?
+        }
+        .Struct { fields } => {
+            for i in 0u64..fields.len() {
+                validate_field_dict_ids(fields[i], mut seen, depth + 1u64)?
+            }
+        }
+        .Dictionary { value_type, .. } => {
+            validate_dt_dict_ids(value_type.view(), mut seen, depth + 1u64)?
+        }
+        _ => ()
+    }
+}
+
+priv fn validate_field_dict_ids(f: Field, mut seen: Map<i64, DataType>, depth: u64) fails { Error } {
+    if f.dict_id is .Some(did) {
+        if f.data_type is .Dictionary { value_type, .. } {
+            let vt: view DataType = value_type.view()
+            if seen.get_view(did) is .Some(prev) {
+                if prev != vt {
+                    fail Error.InvalidSchema
+                }
+            } else {
+                seen.insert(did, value_type.get())
+            }
+        }
+    }
+    validate_dt_dict_ids(f.data_type, mut seen, depth)?
+}
+
+/// Validate every field in `s` and reject conflicting `value_type`s for fields sharing an
+/// explicit `dict_id` (`Error.InvalidSchema`).
 pub fn Schema.validate(s: Schema) fails { Error } {
     for i in 0u64..s.fields.len() {
         s.fields[i].data_type.validate(0u64)?
+    }
+    let seen_dicts: Map<i64, DataType> = Map.new()
+    for i in 0u64..s.fields.len() {
+        validate_field_dict_ids(s.fields[i], mut seen_dicts, 0u64)?
     }
 }
