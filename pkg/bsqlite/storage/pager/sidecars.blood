@@ -1,32 +1,16 @@
 /// `bsqlite` pager sidecar adoption, `PageMemo`, and empty-evidence helpers.
 namespace bsqlite;
 
-priv fn sidecar_open_how(p: Pager) -> std.sys.OpenHow {
-    if p.lease.access is .Reader { .Read } else { .ReadWrite }
-}
-
 /// True when `p` is a named live WAL lease with no `-wal` descriptor attached yet,
 /// so a peer-created `-wal` beside `main` and `-shm` may be adopted.
 priv fn can_adopt_live_wal(p: Pager) -> bool {
     p.files.wal is .None && p.lease.scope is .Named && p.snap.base is .Wal(_) && p.lease.guard is .Live(_)
 }
 
-/// Verify `st` refers to a regular file whose identity is distinct from `main`
-/// and every already-held sidecar, then open `name` via `guard_open_existing`.
-priv fn open_distinct_sidecar(p: Pager, name: str, st: std.sys.Stat) -> FileRef needs { std.sys.Fs } fails { Error } {
-    if !has_file_identity(st) { fail .Io }
-    let .Some(id) = st.file_id() else { fail .Io }
-    let .Some(main) = p.files.main else { fail .Busy }
-    if id == main.id { fail .Io }
-    if p.files.wal is .Some(wal) && id == wal.id { fail .Io }
-    if p.files.shm is .Some(shm) && id == shm.id { fail .Io }
-    if p.files.journal is .Some(j) && id == j.id { fail .Io }
-    guard_open_existing(name, sidecar_open_how(p), st)?
-}
-
 /// Mark a WAL base `.Inherited` / `.Unknown` whenever a previously missing `-wal`
-/// is adopted or `begin_generation_until` fails after attaching one, so the next
-/// write or checkpoint drains both the inode and parent directory.
+/// is adopted or `adopt` / `begin_generation_until` fails before a pending
+/// parent-directory drain completes, so the next write or checkpoint drains
+/// both the inode and parent directory.
 priv fn mark_wal_inherited(mut p: Pager, log: WalState) {
     let back = log
     back.handoff = .Inherited
@@ -53,13 +37,22 @@ priv fn check_adoption_names(p: Pager) needs { std.sys.Fs } fails { Error } {
 /// Adopt a `-wal` file created by a peer after this shared WAL lease opened
 /// (such as a read-only `sqlite3` reader opening `-wal` with `O_RDWR | O_CREAT`
 /// without advancing the published `-shm` header). No-op once `p.files.wal` is
-/// attached; resets `WalState` to `.Inherited` / `.Unknown` via `attach_wal`.
+/// attached; verifies file identity before `check_adoption_names` (preserving
+/// `Io`-over-`Busy` precedence), confirms the candidate is distinct from `main`,
+/// `-shm`, and `-journal`, opens via `guard_open_existing`, and resets `WalState`
+/// to `.Inherited` / `.Unknown` via `attach_wal`.
 priv fn adopt_live_wal_sidecar(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if !can_adopt_live_wal(p) { return }
     let .Some(w) = regular_stat(p.files.wal_name)? else { return }
-    if !has_file_identity(w) { fail Error.Io }
+    if !has_file_identity(w) { fail .Io }
+    let .Some(id) = w.file_id() else { fail .Io }
     check_adoption_names(p)?
-    attach_wal(mut p, open_distinct_sidecar(p, p.files.wal_name, w)?)
+    let .Some(main) = p.files.main else { fail .Busy }
+    if id == main.id { fail .Io }
+    if p.files.shm is .Some(shm) && id == shm.id { fail .Io }
+    if p.files.journal is .Some(j) && id == j.id { fail .Io }
+    let how: std.sys.OpenHow = if p.lease.access is .Reader { .Read } else { .ReadWrite }
+    attach_wal(mut p, guard_open_existing(p.files.wal_name, how, w)?)
 }
 
 /// Discard the old snapshot, reopen it through open_base under the caller's
@@ -412,25 +405,21 @@ priv fn poison_refresh(mut p: Pager) needs { std.sys.Fs } {
 
 /// Adopt a peer-created `-wal` before `reload_snapshot` on a live pin when
 /// `p.files.wal` is still `.None`, sharing `adopt_live_wal_sidecar` for
-/// sampling, identity verification, and attachment. Verifies `check_adoption_names`
-/// both before and after sampling (even when `-wal` is absent) so a cross-database
-/// swap to a directory with or without `-wal` fails `Busy` without poisoning; a
-/// swap before `open` fails `Busy` in `guard_open_existing`. Non-`Busy` errors
-/// such as `Io` still poison `p`.
+/// sampling, identity verification, and attachment. Runs `check_adoption_names`
+/// before and (when `-wal` remains absent) after `adopt_live_wal_sidecar`
+/// outside the poison wrapper so swaps to a directory with or without `-wal`
+/// fail `Busy` without poisoning and transient `Io` on those read-only checks
+/// matches prior behavior without poisoning `p`; a swap before `open` fails
+/// `Busy` in `guard_open_existing`. Non-`Busy` errors returned by
+/// `adopt_live_wal_sidecar` (such as `Io`) still poison `p`.
 priv fn adopt_live_wal_for_refresh(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.files.wal is .Some(_) { return }
-    let adopted = try {
-        check_adoption_names(p)?
-        adopt_live_wal_sidecar(mut p)?
-        // When no `-wal` was observed, re-verify names so a swap to a directory
-        // without `-wal` fails `Busy` before `reload_snapshot` can poison `p`.
-        if p.files.wal is .None { check_adoption_names(p)? }
-        true
-    }
-    if adopted is .Err(e) {
+    check_adoption_names(p)?
+    if (try adopt_live_wal_sidecar(mut p)) is .Err(e) {
         if !(e is .Busy) { poison_refresh(mut p) }
         fail e
     }
+    if p.files.wal is .None { check_adoption_names(p)? }
 }
 
 /// Reload the committed snapshot from the shared WAL index after another
