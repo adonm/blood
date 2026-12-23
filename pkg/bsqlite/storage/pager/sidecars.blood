@@ -8,19 +8,19 @@ priv fn sidecar_open_how(p: Pager) -> std.sys.OpenHow {
 /// True when `p` is a named live WAL lease with no `-wal` descriptor attached yet,
 /// so a peer-created `-wal` beside `main` and `-shm` may be adopted.
 priv fn can_adopt_live_wal(p: Pager) -> bool {
-    p.files.wal is .None && p.lease.scope is .Named && p.snap.base is .Wal && p.lease.guard is .Live
+    p.files.wal is .None && p.lease.scope is .Named && p.snap.base is .Wal(_) && p.lease.guard is .Live(_)
 }
 
 /// Verify `st` refers to a regular file whose identity is distinct from `main`
 /// and every already-held sidecar, then open `name` via `guard_open_existing`.
 priv fn open_distinct_sidecar(p: Pager, name: str, st: std.sys.Stat) -> FileRef needs { std.sys.Fs } fails { Error } {
-    if !has_file_identity(st) { fail Error.Io }
-    let .Some(id) = st.file_id() else { fail Error.Io }
-    let .Some(main) = p.files.main else { fail Error.Busy }
-    if id == main.id { fail Error.Io }
-    if p.files.wal is .Some(wal) && id == wal.id { fail Error.Io }
-    if p.files.shm is .Some(shm) && id == shm.id { fail Error.Io }
-    if p.files.journal is .Some(j) && id == j.id { fail Error.Io }
+    if !has_file_identity(st) { fail .Io }
+    let .Some(id) = st.file_id() else { fail .Io }
+    let .Some(main) = p.files.main else { fail .Busy }
+    if id == main.id { fail .Io }
+    if p.files.wal is .Some(wal) && id == wal.id { fail .Io }
+    if p.files.shm is .Some(shm) && id == shm.id { fail .Io }
+    if p.files.journal is .Some(j) && id == j.id { fail .Io }
     guard_open_existing(name, sidecar_open_how(p), st)?
 }
 
@@ -39,42 +39,6 @@ priv fn mark_wal_inherited(mut p: Pager, log: WalState) {
 priv fn attach_wal(mut p: Pager, wal: FileRef) {
     p.files.wal = .Some(wal)
     if p.snap.base is .Wal(log) { mark_wal_inherited(mut p, log) }
-}
-
-/// Open newly created sidecars a peer added after this lease was pinned. The
-/// first WAL created by another WAL-mode connection appears while an already
-/// open peer still has no -wal descriptor; refresh adopts it under the index
-/// locks already held for the snapshot. Re-checks `check_adoption_names` after
-/// sampling candidate stats so a cross-database rename/swap fails `Busy`
-/// without binding a replacement database's sidecar (a swap after the second
-/// check fails `Busy` in `guard_open_existing` against the sampled stat).
-priv fn adopt_new_sidecars(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    check_adoption_names(p)?
-    let wal_st: Option<std.sys.Stat> = if p.files.wal is .None { regular_stat(p.files.wal_name)? } else { .None }
-    // A live pin is WAL presence: a journal named beside it belongs to another owner.
-    let journal_st: Option<std.sys.Stat> = if !(p.lease.guard is .Live) && p.files.journal is .None {
-        regular_stat(p.files.journal_name)?
-    } else {
-        .None
-    }
-    if wal_st is .None && journal_st is .None { return }
-    check_adoption_names(p)?
-    let new_wal: Option<FileRef> = if wal_st is .Some(w) {
-        .Some(open_distinct_sidecar(p, p.files.wal_name, w)?)
-    } else {
-        .None
-    }
-    errdefer close_slot(mut new_wal)
-    let new_journal: Option<FileRef> = if journal_st is .Some(j) {
-        if new_wal is .Some(wref) && has_file_identity(j) && j.file_id() == .Some(wref.id) {
-            fail Error.Io
-        }
-        .Some(open_distinct_sidecar(p, p.files.journal_name, j)?)
-    } else {
-        .None
-    }
-    if new_wal is .Some(wref) { attach_wal(mut p, wref) }
-    if new_journal is .Some(jref) { p.files.journal = .Some(jref) }
 }
 
 /// A log adopted by name must sit beside the very main and index this pin
@@ -446,11 +410,24 @@ priv fn poison_refresh(mut p: Pager) needs { std.sys.Fs } {
     release_tx_locks(mut p)
 }
 
-/// Adopt newly appearing sidecars before `reload_snapshot`. Preserves `Busy`
-/// without poisoning (e.g. a renamed or swapped database, since `p` has not
-/// been mutated), while poisoning on non-`Busy` errors such as `Io`.
-priv fn adopt_new_sidecars_for_refresh(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    if (try adopt_new_sidecars(mut p)) is .Err(e) {
+/// Adopt a peer-created `-wal` before `reload_snapshot` on a live pin when
+/// `p.files.wal` is still `.None`, sharing `adopt_live_wal_sidecar` for
+/// sampling, identity verification, and attachment. Verifies `check_adoption_names`
+/// both before and after sampling (even when `-wal` is absent) so a cross-database
+/// swap to a directory with or without `-wal` fails `Busy` without poisoning; a
+/// swap before `open` fails `Busy` in `guard_open_existing`. Non-`Busy` errors
+/// such as `Io` still poison `p`.
+priv fn adopt_live_wal_for_refresh(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.files.wal is .Some(_) { return }
+    let adopted = try {
+        check_adoption_names(p)?
+        adopt_live_wal_sidecar(mut p)?
+        // When no `-wal` was observed, re-verify names so a swap to a directory
+        // without `-wal` fails `Busy` before `reload_snapshot` can poison `p`.
+        if p.files.wal is .None { check_adoption_names(p)? }
+        true
+    }
+    if adopted is .Err(e) {
         if !(e is .Busy) { poison_refresh(mut p) }
         fail e
     }
@@ -478,7 +455,7 @@ priv fn refresh_pager_in(mut p: Pager, maps: [ShmMap]) -> bool needs { std.sys.F
         .Some(tok) => if tok == new_token { return false },
         .None => ()
     }
-    adopt_new_sidecars_for_refresh(mut p)?
+    adopt_live_wal_for_refresh(mut p)?
     let loaded = try {
         reload_snapshot(mut p, access)?
         true
@@ -515,7 +492,7 @@ priv fn refresh_writer_locked_in(mut p: Pager, maps: [ShmMap]) -> bool needs { s
         return false
     }
     if !(p.lease.guard is .Live) { fail Error.Busy }
-    adopt_new_sidecars_for_refresh(mut p)?
+    adopt_live_wal_for_refresh(mut p)?
     let loaded = try {
         let backfill = read_shm_u32_in(mut p, GUARD_SHM_BACKFILL, maps)?
         let attempted = read_shm_u32_in(mut p, GUARD_SHM_ATTEMPTED, maps)?

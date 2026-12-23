@@ -35,10 +35,10 @@ priv enum WalOrigin { Created, Adopted }
 
 /// Verify lease names, tolerating a newly appearing `-wal` on a named live
 /// shared-WAL writer that has not yet attached `p.files.wal`.
-priv fn ww_check_lease_names_allow_new_wal(p: Pager) needs { std.sys.Fs } fails { Error } {
-    if p.phase is .Poisoned { fail Error.Io }
+priv fn check_lease_names_allow_new_wal(p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned { fail .Io }
     if p.lease.access is .SharedWriter && can_adopt_live_wal(p) {
-        if p.files.main is .None { fail Error.Io }
+        if p.files.main is .None { fail .Io }
         verify_writer_names(p)?
         return
     }
@@ -49,18 +49,26 @@ priv fn ww_check_lease_names_allow_new_wal(p: Pager) needs { std.sys.Fs } fails 
 /// that a shared-WAL peer created concurrently while this writer held
 /// `GUARD_WAL_WRITE_LOCK` (typically an empty 0-byte file opened with
 /// `O_CREAT`; any residual tail bytes are drained in `adopt` and truncated to
-/// zero in `begin_generation_until` whenever `slot_len != 0`). Assigns
+/// zero in `begin_generation_until` whenever `slot_len != 0`). On the created
+/// path, re-verifies `check_adoption_names` while `p.files.wal` is still
+/// `.None` and closes the staged descriptor on failure so a cross-database
+/// swap cannot bind or write into a replacement directory's `-wal`. Assigns
 /// `p.files.wal` on both paths and returns whether it was created or adopted.
 priv fn ww_create_or_adopt_wal(mut p: Pager) -> WalOrigin needs { std.sys.Fs } fails { Error } {
     match (try create_exclusive_file(ww_wal_path(p), false)) {
         .Ok(created) => {
-            p.files.wal = .Some(created)
+            let staged: Option<FileRef> = .Some(created)
+            errdefer close_slot(mut staged)
+            if p.lease.scope is .Named && p.files.main is .Some(_) {
+                check_adoption_names(p)?
+            }
+            p.files.wal = staged
             .Created
         },
         .Err(.Busy) => {
             if p.lease.access is .SharedWriter && can_adopt_live_wal(p) {
                 adopt_live_wal_sidecar(mut p)?
-                if p.files.wal is .Some { return .Adopted }
+                if p.files.wal is .Some(_) { return .Adopted }
             }
             fail Error.Busy
         },
@@ -190,7 +198,7 @@ priv fn adopt(mut p: Pager, use_log: LogUse) needs { std.sys.Fs } fails { Error 
     // verify_writer_names); a handoff or retirement proves every name.
     if (base.handoff is .Inherited && !descriptor_pinned_wal(p)) || use_log is .Retire {
         if use_log is .Retire { check_lease_names(p)? }
-        else { ww_check_lease_names_allow_new_wal(p)? }
+        else { check_lease_names_allow_new_wal(p)? }
     }
     if base.handoff is .Inherited {
         // A foreign checkpointer may have left other pages volatile, so main
@@ -463,7 +471,7 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
     }
     if shared && p.files.wal is .None {
         adopt_live_wal_sidecar(mut p)?
-        if p.files.wal is .Some { pre = ww_log(p)? }
+        if p.files.wal is .Some(_) { pre = ww_log(p)? }
     }
     // FULL and EXTRA run the trailing commit drain after writing the frames,
     // so defer the header flush to that drain; NORMAL/OFF keep draining it here.
