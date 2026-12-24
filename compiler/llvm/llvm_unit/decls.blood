@@ -203,6 +203,9 @@ pub fn base_unit_c_decls_for(target: LlvmTarget) -> Vec<EmitRow> {
     out.push(EmitRow { kind: RowKind.Declare { kind: DeclKind.RuntimeFn }, key: "@strtoll", text: BASE_DECL_STRTOLL })
     out.push(EmitRow { kind: RowKind.Declare { kind: DeclKind.RuntimeFn }, key: "@strtoull", text: BASE_DECL_STRTOULL })
     out.push(EmitRow { kind: RowKind.Declare { kind: DeclKind.RuntimeFn }, key: "@malloc", text: if is_b32 { BASE_DECL_MALLOC_B32 } else { BASE_DECL_MALLOC_B64 } })
+    if target is LlvmTarget.XtensaEsp32s3 {
+        out.push(EmitRow { kind: RowKind.Declare { kind: DeclKind.RuntimeFn }, key: "@memalign", text: "declare noalias ptr @memalign(i32, i32) nounwind\n" })
+    }
     out.push(EmitRow { kind: RowKind.Declare { kind: DeclKind.RuntimeFn }, key: "@llvm.threadlocal.address.p0", text: BASE_DECL_TLS_ADDR })
     out.push(EmitRow { kind: RowKind.Declare { kind: DeclKind.RuntimeFn }, key: "@_exit", text: BASE_DECL_EXIT })
     out.push(EmitRow { kind: RowKind.Declare { kind: DeclKind.RuntimeFn }, key: "@free", text: BASE_DECL_FREE })

@@ -46,7 +46,7 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     out.push("declare ptr @malloc(i32) nounwind\n")
     out.push("declare ptr @calloc(i32, i32) nounwind\n")
     out.push("declare ptr @realloc(ptr, i32) nounwind\n")
-    out.push("declare ptr @memalign(i32, i32) nounwind\n")
+    out.push("declare noalias ptr @memalign(i32, i32) nounwind\n")
     out.push("declare i32 @posix_memalign(ptr, i32, i32) nounwind\n")
     out.push("declare void @free(ptr) nounwind\n")
     out.push("declare void @abort() noreturn nounwind\n")
@@ -67,15 +67,17 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, FreestandingHostExports.Omitted, empty_pages)
 
     // Native ESP-IDF allocator bridges (thread-safe across Core 0 + Core 1, SRAM + PSRAM).
+    // Always enforce >= 16-byte alignment because ESP-IDF newlib `malloc` only guarantees 4-byte
+    // alignment while Blood `std.rt` (`buf_free_sized`, `box_free_16`) requires 16-byte alignment.
     push_ir_fn(mut out, "define ${link}ptr @blood_alloc(i32 %size, i32 %align) #0", [
         ("entry", [
             "%sz_z = icmp eq i32 %size, 0",
             "%sz = select i1 %sz_z, i32 1, i32 %size",
-            "%wide = icmp ugt i32 %align, 8",
-            "br i1 %wide, label %aligned, label %plain",
+            "%small = icmp ult i32 %align, 16",
+            "%eff = select i1 %small, i32 16, i32 %align",
+            "%pa = tail call noalias ptr @memalign(i32 %eff, i32 %sz)",
+            "ret ptr %pa",
         ]),
-        ("plain", ["%pm = tail call ptr @malloc(i32 %sz)", "ret ptr %pm"]),
-        ("aligned", ["%pa = tail call ptr @memalign(i32 %align, i32 %sz)", "ret ptr %pa"]),
     ])
     push_ir_fn(mut out, "define ${link}void @blood_free(ptr %p, i32 %size) #0", [
         ("entry", ["tail call void @free(ptr %p)", "ret void"]),

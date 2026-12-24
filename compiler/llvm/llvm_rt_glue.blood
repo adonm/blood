@@ -295,7 +295,12 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         }
         BirOp.RtAlloc { dst, size } => {
             let n = fresh_tmp(mut fe)
-            if fe.ptr_width is PtrWidth.B32 {
+            if c.target is LlvmTarget.XtensaEsp32s3 {
+                // ESP-IDF newlib `malloc` only guarantees 4-byte alignment; `std.rt` requires
+                // 16-byte aligned blocks (`buf_free_sized` checks `(addr & 7) == 0` and
+                // `box_free_16` checks `(addr & 15) == 0`). `free()` releases `memalign()` blocks.
+                emit_ir2(mut out, fe, "  %rtahi_~n = icmp ugt i64 ~0, 2147483647\n  %rtas32_~n = trunc i64 ~0 to i32\n  %rtasz0_~n = select i1 %rtahi_~n, i32 -1, i32 %rtas32_~n\n  %rtaz_~n = icmp eq i32 %rtasz0_~n, 0\n  %rtasz_~n = select i1 %rtaz_~n, i32 1, i32 %rtasz0_~n\n  %rtap_~n = call noalias ptr @memalign(i32 16, i32 %rtasz_~n)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst))
+            } else if fe.ptr_width is PtrWidth.B32 {
                 emit_ir2(mut out, fe, "  %rtahi_~n = icmp ugt i64 ~0, 2147483647\n  %rtas32_~n = trunc i64 ~0 to i32\n  %rtasz_~n = select i1 %rtahi_~n, i32 -1, i32 %rtas32_~n\n  %rtap_~n = call noalias ptr @malloc(i32 %rtasz_~n)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst))
             } else {
                 emit_ir2(mut out, fe, "  %rtap_~n = call noalias ptr @malloc(i64 ~0)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst))
