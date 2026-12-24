@@ -1,0 +1,107 @@
+/// Native 32-bit ESP-IDF runtime emitter (`rt.ll`) for Xtensa ESP32-S3 (`xtensa-esp-unknown-elf`).
+///
+/// Reuses `freestanding.blood`'s 32-bit state cells, arena/cell drop stacks, and structured trap
+/// diagnostics while delegating heap allocation and libc primitives directly to ESP-IDF's native
+/// newlib + FreeRTOS `heap_caps` allocator (`malloc`/`memalign`/`free`/`memcpy`/`memset`/`abort`),
+/// avoiding symbol collisions and allowing allocations to span SRAM and PSRAM safely across cores.
+namespace compiler;
+
+/// Native ESP-IDF runtime emission seam for `RtInput`.
+pub trait EspIdfRtEmit {
+    /// Emit the 32-bit ESP-IDF shared runtime IR (`rt.ll`) for `XtensaEsp32s3`.
+    fn emit_espidf_rt_ir(rt: Self) -> str fails { BodyGap }
+}
+
+impl EspIdfRtEmit for RtInput {
+    fn emit_espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+        espidf_rt_ir(rt)?
+    }
+}
+
+priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    if rt.mode is RtMode.Shared {
+        fail BodyGap { reason: "shared runtime is supplied by the host" }
+    }
+    let target = LlvmTarget.XtensaEsp32s3
+    let triple = target_profile(target).triple()
+    let layout = shard_layout(target)
+    let link = rt_visibility(rt.mode)
+    // Omit shared mutable export-frame lists so concurrent Core 0 / Core 1 FreeRTOS tasks
+    // calling pure @export entry points stay 100% lock-free with zero .tbss stack overhead.
+    let frame: FreestandingExportFrame = FreestandingExportFrame.Omitted
+    let out = str_cap_seed(48000u64, "source_filename = \"blood\"\n; Native ESP-IDF ${triple} runtime\n")
+    out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
+
+    // Core LLVM intrinsics + native ESP-IDF newlib declarations (zero duplicate libc definitions).
+    for i in 0..FREESTANDING_CORE_INTRINSIC_DECLS.len() {
+        out.push(FREESTANDING_CORE_INTRINSIC_DECLS[i].decl)
+        out.push("\n")
+    }
+    out.push("$DECL_UADD_OVF_I64\n$DECL_UMUL_OVF_I64\n$DECL_ASSUME\n$DECL_TLS_ADDR\n$DECL_TRAP\n")
+    out.push("$DECL_MEMCPY\n$DECL_MEMMOVE\n$DECL_MEMSET\n")
+    for i in 0..FREESTANDING_MEM_INTRINSIC_DECLS.len() {
+        out.push(FREESTANDING_MEM_INTRINSIC_DECLS[i].decl)
+        out.push("\n")
+    }
+    out.push("declare ptr @malloc(i32) nounwind\n")
+    out.push("declare ptr @calloc(i32, i32) nounwind\n")
+    out.push("declare ptr @realloc(ptr, i32) nounwind\n")
+    out.push("declare ptr @memalign(i32, i32) nounwind\n")
+    out.push("declare i32 @posix_memalign(ptr, i32, i32) nounwind\n")
+    out.push("declare void @free(ptr) nounwind\n")
+    out.push("declare void @abort() noreturn nounwind\n")
+    out.push("declare void @_exit(i32) noreturn nounwind\n")
+    out.push("declare i32 @strlen(ptr nocapture readonly) readonly nounwind\n")
+    out.push("declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) readonly nounwind\n")
+    out.push("declare i32 @strcmp(ptr nocapture readonly, ptr nocapture readonly) readonly nounwind\n")
+    out.push("declare ptr @memchr(ptr readonly, i32, i32) readonly nounwind\n")
+    out.push("declare ptr @__errno() nounwind\n\n")
+
+    // Runtime globals (without wasm linear-memory globals).
+    let empty_pages = FreestandingPageSource {
+        intrinsics: [],
+        global_decls: "",
+        heap_base_sym: "@__blood_buf_empty",
+        grow_to_blocks: [("entry", ["ret i1 false"])],
+    }
+    push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, FreestandingHostExports.Omitted, empty_pages)
+
+    // Native ESP-IDF allocator bridges (thread-safe across Core 0 + Core 1, SRAM + PSRAM).
+    push_ir_fn(mut out, "define ${link}ptr @blood_alloc(i32 %size, i32 %align) #0", [
+        ("entry", [
+            "%sz_z = icmp eq i32 %size, 0",
+            "%sz = select i1 %sz_z, i32 1, i32 %size",
+            "%wide = icmp ugt i32 %align, 8",
+            "br i1 %wide, label %aligned, label %plain",
+        ]),
+        ("plain", ["%pm = tail call ptr @malloc(i32 %sz)", "ret ptr %pm"]),
+        ("aligned", ["%pa = tail call ptr @memalign(i32 %align, i32 %sz)", "ret ptr %pa"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @blood_free(ptr %p, i32 %size) #0", [
+        ("entry", ["tail call void @free(ptr %p)", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}ptr @__blood_last_trap_ptr() #0", [
+        ("entry", ["ret ptr @__blood_last_trap"]),
+    ])
+    out.push("define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0 {\nentry:\n  ret void\n}\n")
+    out.push("define ${link}void @__blood_rt_write_err_escaped(ptr %p, i64 %len, ptr %alphabet) cold noinline #0 {\nentry:\n  ret void\n}\n")
+    out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  ret void\n}\n")
+    out.push("define ${link}void @__blood_trap_guard_reset() noinline #0 {\nentry:\n  ret void\n}\n")
+    push_freestanding_f16_libcalls(mut out, link)
+    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, target)
+    out.push("\n")
+    push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false })
+    let arena_release = emit_rt_arena_release_decl(mut out, rt)
+    let scratch_rel = match arena_release {
+        Option.Some { value: rel } => "  %r = call fastcc i8 ${rel.raw}()\n"
+        Option.None => ""
+    }
+    out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 4\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${scratch_rel}  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
+    push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
+    push_freestanding_unwind_and_jobs(mut out, link)
+    let suffix = target_cpu_attr_suffix(rt.target_attrs)
+    out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"none\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
+    // Xtensa ELF relocations from `.literal` pools require file-local (`internal`) symbols rather
+    // than assembler-local `.L` temporary symbols (`private`).
+    out.replace("define private ", "define internal ")
+}

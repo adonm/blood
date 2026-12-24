@@ -201,7 +201,7 @@ pub fn emit_lane_unary(mut out: str, mut fe: FnEmitter, parts: LaneEmit, op: Bir
 }
 
 /// Emits full vector binary operations (arithmetic, bitwise, shifts, comparisons) with direct `<N x T>` loads/stores.
-pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, op: BirBinOp, dst: u32, l: u32, r: u32) fails { BodyGap } {
+pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, target: LlvmTarget, parts: LaneEmit, op: BirBinOp, dst: u32, l: u32, r: u32) fails { BodyGap } {
     let t = parts.lane_text
     let w = parts.width.to_u64()
     let vt = lane_ty_text("<", ">", t, parts.width)
@@ -233,6 +233,20 @@ pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, o
     if is_comparison(op) {
         let inst = simple_binary(op, arith)
         let zt = lane_ty_text("<", ">", "i8", parts.width)
+        if target is LlvmTarget.XtensaEsp32s3 {
+            let acc = "poison"
+            for li in 0u64..w {
+                let k = "${n}_${li}"
+                out.push("  %lnb_le_${k} = extractelement ${vt} ${lv}, i32 ${li}\n")
+                out.push("  %lnb_re_${k} = extractelement ${vt} ${rv}, i32 ${li}\n")
+                out.push("  %lnb_ce_${k} = ${inst} ${t} %lnb_le_${k}, %lnb_re_${k}\n")
+                out.push("  %lnb_ze_${k} = zext i1 %lnb_ce_${k} to i8\n")
+                out.push("  %lnb_v_${k} = insertelement ${zt} ${acc}, i8 %lnb_ze_${k}, i32 ${li}\n")
+                acc = "%lnb_v_${k}"
+            }
+            bind_lane_vec(mut out, fe, dst, zt, acc, 1)
+            return
+        }
         emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
         emit_ir2(mut out, fe, "  %lnb_z_~n = zext ~0 %lnb_c_~n to ~1\n", n, bt, zt)
         bind_lane_vec(mut out, fe, dst, zt, "%lnb_z_$n", 1)

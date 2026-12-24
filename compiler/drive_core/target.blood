@@ -53,6 +53,8 @@ pub const WASM32_UNKNOWN: Target = Target { parsed: compiler.ParsedTarget { targ
 pub const WASM32_WASI: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Wasm32Wasi, env: compiler.ParsedEnv.Wasm } }
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Aarch64Android, env: compiler.ParsedEnv.Android } }
+/// Espressif ESP32-S3 (Xtensa LX7, ESP-IDF 5.x static archive).
+pub const XTENSA_ESP32S3: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.XtensaEsp32s3, env: compiler.ParsedEnv.Elf } }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
@@ -149,6 +151,12 @@ pub fn Target.is_linux(t: Target) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn Target.is_android(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Android
+}
+
+/// Whether `t` targets ESP-IDF (embedded Xtensa/RISC-V static archive).
+@budget(max_heap_allocs: 0)
+pub fn Target.is_espidf(t: Target) -> bool {
+    t.os() is compiler.TargetOsKind.EspIdf
 }
 
 /// The target `text` names: one of the eighteen short names (`macos-arm64`, `wasm32-wasi`,

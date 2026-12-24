@@ -776,6 +776,7 @@ pub enum UnitRtKind { NamedType, RuntimeFn, ExternalGlobal }
 /// ELF `.so` with initial-exec TLS needs static TLS space the loader may not have left. Windows
 /// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
+    if target is LlvmTarget.XtensaEsp32s3 { return "" }
     if target_is_windows(target) || target_is_wasm(target) { return "thread_local" }
     match mode {
         RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"

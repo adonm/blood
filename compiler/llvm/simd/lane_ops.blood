@@ -34,10 +34,23 @@ priv fn emit_lane_load(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: La
     }
     emit_ir3(mut out, fe, "  %~0_v_~n = load ~1, ptr %~0_p_~n, align ~2\n", n, pfx, ctx.vt, al_s)
     if is_raw && ctx.parts.bool_lane {
-        let bt = lane_ty_text("<", ">", "i1", ctx.parts.width)
-        emit_ir1(mut out, fe, "  %lld_b_~n = icmp ne ~0 %lld_v_~n, zeroinitializer\n", n, ctx.vt)
-        emit_ir2(mut out, fe, "  %lld_z_~n = zext ~0 %lld_b_~n to ~1\n", n, bt, ctx.vt)
-        bind_lane_vec(mut out, fe, d, ctx.vt, "%lld_z_$n", 1)
+        if ctx.c.target is LlvmTarget.XtensaEsp32s3 {
+            let acc = "poison"
+            for li in 0u64..ctx.w {
+                let k = "${n}_${li}"
+                out.push("  %lld_e_${k} = extractelement ${ctx.vt} %lld_v_${n}, i32 ${li}\n")
+                out.push("  %lld_c_${k} = icmp ne i8 %lld_e_${k}, 0\n")
+                out.push("  %lld_z_${k} = zext i1 %lld_c_${k} to i8\n")
+                out.push("  %lld_a_${k} = insertelement ${ctx.vt} ${acc}, i8 %lld_z_${k}, i32 ${li}\n")
+                acc = "%lld_a_${k}"
+            }
+            bind_lane_vec(mut out, fe, d, ctx.vt, acc, 1)
+        } else {
+            let bt = lane_ty_text("<", ">", "i1", ctx.parts.width)
+            emit_ir1(mut out, fe, "  %lld_b_~n = icmp ne ~0 %lld_v_~n, zeroinitializer\n", n, ctx.vt)
+            emit_ir2(mut out, fe, "  %lld_z_~n = zext ~0 %lld_b_~n to ~1\n", n, bt, ctx.vt)
+            bind_lane_vec(mut out, fe, d, ctx.vt, "%lld_z_$n", 1)
+        }
     } else {
         bind_lane_vec(mut out, fe, d, ctx.vt, "%${pfx}_v_$n", ctx.al)
     }
@@ -66,6 +79,21 @@ priv fn emit_lane_select(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: O
     let mv = load_lane_value(mut out, mut fe, ctx.c.f, args[0], "<${ctx.w} x i8>", 1)
     let tv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
     let fv = load_lane_value(mut out, mut fe, ctx.c.f, args[2], ctx.vt, ctx.al)
+    if ctx.c.target is LlvmTarget.XtensaEsp32s3 {
+        let acc = "poison"
+        for li in 0u64..ctx.w {
+            let k = "${n}_${li}"
+            out.push("  %lsel_mb_${k} = extractelement <${ctx.w} x i8> ${mv}, i32 ${li}\n")
+            out.push("  %lsel_mc_${k} = trunc i8 %lsel_mb_${k} to i1\n")
+            out.push("  %lsel_te_${k} = extractelement ${ctx.vt} ${tv}, i32 ${li}\n")
+            out.push("  %lsel_fe_${k} = extractelement ${ctx.vt} ${fv}, i32 ${li}\n")
+            out.push("  %lsel_re_${k} = select i1 %lsel_mc_${k}, ${ctx.t} %lsel_te_${k}, ${ctx.t} %lsel_fe_${k}\n")
+            out.push("  %lsel_a_${k} = insertelement ${ctx.vt} ${acc}, ${ctx.t} %lsel_re_${k}, i32 ${li}\n")
+            acc = "%lsel_a_${k}"
+        }
+        bind_lane_vec(mut out, fe, d, ctx.vt, acc, ctx.al)
+        return
+    }
     let bt = "<${ctx.w} x i1>"
     emit_ir2(mut out, fe, "  %lsel_m_~n = trunc <~0 x i8> ~1 to ", n, "${ctx.w}", mv)
     out.push(bt); push_inst_end(mut out, fe)
@@ -84,6 +112,22 @@ priv fn emit_lane_alignr(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: O
             let pv = load_lane_value(mut out, mut fe, ctx.c.f, args[0], ctx.vt, ctx.al)
             let cv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
             let n = fresh_tmp(mut fe)
+            if ctx.c.target is LlvmTarget.XtensaEsp32s3 {
+                let acc = "poison"
+                for li in 0u64..ctx.w {
+                    let k = "${n}_${li}"
+                    let pos = kv + li
+                    if pos < ctx.w {
+                        out.push("  %lar_e_${k} = extractelement ${ctx.vt} ${pv}, i32 ${pos}\n")
+                    } else {
+                        out.push("  %lar_e_${k} = extractelement ${ctx.vt} ${cv}, i32 ${pos - ctx.w}\n")
+                    }
+                    out.push("  %lar_a_${k} = insertelement ${ctx.vt} ${acc}, ${ctx.t} %lar_e_${k}, i32 ${li}\n")
+                    acc = "%lar_a_${k}"
+                }
+                bind_lane_vec(mut out, fe, d, ctx.vt, acc, ctx.al)
+                return
+            }
             let mask = lane_range_mask(kv, ctx.w)
             emit_ir4(mut out, fe, "  %lar_v_~n = shufflevector ~0 ~1, ~0 ~2, <~3 x i32> ", n, ctx.vt, pv, cv, "${ctx.w}")
             out.push(mask); push_inst_end(mut out, fe)
@@ -417,10 +461,36 @@ priv fn emit_swizzle_chunk(mut out: str, mut fe: FnEmitter, isa: SimdIsa, chunk_
     }
 }
 
-priv fn emit_lane_swizzle(mut out: str, mut fe: FnEmitter, f: BirFunction, isa: SimdIsa, parts: LaneEmit, dst: u32, tbl_r: u32, idx_r: u32) {
+priv fn emit_lane_swizzle(mut out: str, mut fe: FnEmitter, target: LlvmTarget, f: BirFunction, isa: SimdIsa, parts: LaneEmit, dst: u32, tbl_r: u32, idx_r: u32) {
     let w = parts.width.to_u64()
     let vt = "<$w x i8>"
     let al = if parts.align > 0 { parts.align } else { 1 }
+    if target is LlvmTarget.XtensaEsp32s3 {
+        let n = fresh_tmp(mut fe)
+        let tv = load_lane_value(mut out, mut fe, f, tbl_r, vt, al)
+        let iv = load_lane_value(mut out, mut fe, f, idx_r, vt, al)
+        let slot = "%sw_tbl_$n"
+        c_push_entry_alloca(mut fe, slot.clone(), "[$w x i8]", 1)
+        out.push("  store ${vt} ${tv}, ptr ${slot}, align 1\n")
+        let lanes: u64 = if w < 16u64 { w } else { 16u64 }
+        let acc = "poison"
+        for i in 0u64..w {
+            let k = "${n}_${i}"
+            let base_off = i & ~15u64
+            out.push("  %sw_idx_${k} = extractelement ${vt} ${iv}, i32 ${i}\n")
+            out.push("  %sw_ok_${k} = icmp ult i8 %sw_idx_${k}, ${lanes}\n")
+            out.push("  %sw_iz_${k} = zext i8 %sw_idx_${k} to i32\n")
+            out.push("  %sw_cl_${k} = select i1 %sw_ok_${k}, i32 %sw_iz_${k}, i32 0\n")
+            out.push("  %sw_off_${k} = add i32 ${base_off}, %sw_cl_${k}\n")
+            out.push("  %sw_p_${k} = getelementptr inbounds [${w} x i8], ptr ${slot}, i32 0, i32 %sw_off_${k}\n")
+            out.push("  %sw_ld_${k} = load i8, ptr %sw_p_${k}, align 1\n")
+            out.push("  %sw_v_${k} = select i1 %sw_ok_${k}, i8 %sw_ld_${k}, i8 0\n")
+            out.push("  %sw_a_${k} = insertelement ${vt} ${acc}, i8 %sw_v_${k}, i32 ${i}\n")
+            acc = "%sw_a_${k}"
+        }
+        bind_lane_vec(mut out, fe, dst, vt, acc, al)
+        return
+    }
     if isa is SimdIsa.Generic || w < 16u64 {
         // Constant-time, register-only 16-way lane sweep (no index-dependent stack loads, so
         // callers such as pkg/tls GHASH stay free of data-dependent memory addresses under
@@ -519,7 +589,7 @@ pub fn emit_lane_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
         LaneOpKind.Select => emit_lane_select(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.Swizzle => {
             let Option.Some(d) = dst else { fail BodyGap { reason: "lane swizzle missing dst" } }
-            emit_lane_swizzle(mut out, mut fe, c.f, fn_simd_isa(c.simd_isa, c.simd_features), parts, d, args[0], args[1])
+            emit_lane_swizzle(mut out, mut fe, c.target, c.f, fn_simd_isa(c.simd_isa, c.simd_features), parts, d, args[0], args[1])
         }
         LaneOpKind.Alignr => emit_lane_alignr(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.Fma => emit_lane_fma(mut out, mut fe, ctx, dst, args)?

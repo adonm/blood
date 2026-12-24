@@ -62,7 +62,7 @@ priv fn target_is_le_neon(t: LlvmTarget) -> bool {
         | LlvmTarget.Aarch64Xros | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator => true
         LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Linux | LlvmTarget.X86_64Windows
-        | LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => false
+        | LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.XtensaEsp32s3 => false
     }
 }
 
@@ -609,6 +609,28 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
     let bt = "<$w x i1>"
     let mv = load_lane_value(mut out, mut fe, c.f, src, vt, 1)
     let dreg = reg_ssa(fe, dst)
+    if c.target is LlvmTarget.XtensaEsp32s3 {
+        let out_ty = if w == 64 { "i64" } else { "i32" }
+        let acc = "0"
+        for li in 0u64..w {
+            let k = "${n}_${li}"
+            out.push("  %lmm_e_${k} = extractelement ${vt} ${mv}, i32 ${li}\n")
+            out.push("  %lmm_b_${k} = and i8 %lmm_e_${k}, 1\n")
+            out.push("  %lmm_z_${k} = zext i8 %lmm_b_${k} to ${out_ty}\n")
+            if li == 0u64 {
+                acc = "%lmm_z_${k}"
+            } else {
+                out.push("  %lmm_s_${k} = shl ${out_ty} %lmm_z_${k}, ${li}\n")
+                let next_acc = if li + 1u64 == w { dreg.clone() } else { "%lmm_a_${k}" }
+                out.push("  ${next_acc} = or ${out_ty} ${acc}, %lmm_s_${k}\n")
+                acc = next_acc
+            }
+        }
+        if w <= 1u64 {
+            out.push("  ${dreg} = add ${out_ty} ${acc}, 0\n")
+        }
+        return
+    }
     if isa is SimdIsa.WasmSimd128 && (w == 16 || w == 32 || w == 64) {
         emit_wasm_movemask(mut out, mut fe, c, n, w, vt, mv, dst, dreg)
         return
