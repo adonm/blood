@@ -588,7 +588,7 @@ priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
         let _ = dom_between_with(f.blocks.len(), cfg.pred_off, cfg.pred_from, Option.None, at, mut st.pool.sc)
         let (_, haz) = vb_writes_in_with(f.slots.len(), wi, mut st.pool.sc)
         let nw = st.pool.sc.written_list.len()
-        for wi_i: u64 in 0..nw { vb_fresh_slot(types, f, mut st.pool, mut env, st.pool.sc.written_list.items.get(wi_i).to_u32()) }
+        for wi_i: u64 in 0..nw { vb_clear_slot(mut env, st.pool.sc.written_list.items.get(wi_i).to_u32()) }
         if haz { vb_new_field_epoch(mut st.pool, mut env) }
     }
     let block = f.blocks[at]
@@ -748,8 +748,8 @@ priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
     for ki: u64 in k0..k1 { let c = cfg.kid_to.get(ki).to_u64(); if vb_is_single_pred(cfg, c, at) { direct.push(c) } else { joined.push(c) } }
     let ordered = sort_rpo(joined, cfg.rank)
     let nd = direct.len(); let no = ordered.len()
-    if no > 0 && at < st.dom_valid.len() {
-        env.tracking = true; env.facts.tracking = true
+    let set_dom = no > 0 && at < st.dom_valid.len()
+    if set_dom {
         st.dom_ne[at] = env.facts.edges.len()
         st.dom_eu[at] = env.facts.edge_undo.len()
         st.dom_nsr[at] = env.facts.sub_rels.len()
@@ -760,8 +760,12 @@ priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
         else { let m = vb_mark(mut env); vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, direct[di], mut env, mut st)?; vb_rewind(mut env, m) }
     }
     for oi: u64 in 0..no {
-        if oi + 1 == no { vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)? }
-        else { let m = vb_mark(mut env); vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)?; vb_rewind(mut env, m) }
+        if oi + 1 == no {
+            if set_dom { st.dom_valid[at] = false }
+            vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)?
+        } else {
+            let m = vb_mark(mut env); vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)?; vb_rewind(mut env, m)
+        }
     }
 }
 
@@ -793,22 +797,36 @@ priv fn vb_walk_joined(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction
             let any_c = lw.stores.len() > 0 && (for si: u64 in 0..ns { if written[si] && si < lw.store_cnt.len() && lw.store_cnt[si] > 0 && !lw.bad_write[si] { break true } } else { false })
             if any_c {
                 let init_vals = j_env.slot_val.clone()
-                let init_spans = [match a { Option.Some { value } => FlowFacts.aff_span(j_env.facts, value), Option.None => Option<Span>.None } for a in j_env.slot_val]
+                let init_spans = [
+                    match j_env.slot_val[si] {
+                        Option.Some { value } => FlowFacts.aff_span(j_env.facts, value)
+                        Option.None => if si < f.slots.len() { vb_ty_span(types, f.slots[si].ty) } else { Option<Span>.None }
+                    }
+                    for si: u64 in 0..j_env.slot_val.len()
+                ]
                 let init_facts = FlowFacts { spans: j_env.facts.spans.clone(), edges: j_env.facts.edges.clone(), scaled_edges: j_env.facts.scaled_edges.clone(), sub_rels: j_env.facts.sub_rels.clone() }
-                for si: u64 in 0..ns { if written[si] { vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32()) } }
+                for si: u64 in 0..ns {
+                    if written[si] {
+                        if si < lw.store_cnt.len() && lw.store_cnt[si] > 0 && !lw.bad_write[si] {
+                            vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32())
+                        } else {
+                            vb_clear_slot(mut j_env, si.to_u32())
+                        }
+                    }
+                }
                 if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
                 vb_loop_refine(
                     types, f, cfg, between, child, written, mut lw,
                     init_vals, init_spans, init_facts, haz, mut st.pool, mut j_env,
                 )
             } else {
-                for si: u64 in 0..ns { if written[si] { vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32()) } }
+                for si: u64 in 0..ns { if written[si] { vb_clear_slot(mut j_env, si.to_u32()) } }
                 if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
             }
         }
     } else {
         for wi_i: u64 in 0..st.pool.sc.written_list.len() {
-            vb_fresh_slot(types, f, mut st.pool, mut j_env, st.pool.sc.written_list.items.get(wi_i).to_u32())
+            vb_clear_slot(mut j_env, st.pool.sc.written_list.items.get(wi_i).to_u32())
         }
         if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
         if p1 - p0 >= 2 {

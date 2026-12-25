@@ -4058,3 +4058,79 @@ test "loop header CSR helpers fail closed on boundary offsets and non-dominated 
     assert !vb_postdom_head(cfg_no_edges, dom_only, 1, 2, 1, mut Vec.filled(nb, false))
     assert vb_slot_written_from(types, f, cfg_no_edges, dom_only, 1, 1, 1, mut Vec.filled(nb, false))
 }
+
+test "lazy non-scalar slot invalidation bounds base_ranges across sequential opaque joins and preserves Infer/Check parity" {
+    let types = vbx_types()
+    // 64 exposed `buf<u8>` slots (type 6) + 1 `u64` counter slot (type 3), exposed via writable BufSlice.
+    // Regs: 0=bool cond, 1=slice (type 4), 2=u64 zero, 3=unit, 4=u64 len, 5=u64 idx, 6=u8 elem.
+    let n_bufs: u64 = 64
+    let n_diamonds: u64 = 40
+    let slots: Vec<compiler.BirSlot> = []
+    for si: u64 in 0..n_bufs { slots.push(vdw_slot(si.to_u32(), 6)) }
+    slots.push(vdw_slot(n_bufs.to_u32(), 3))
+    let b0_insts: Vec<compiler.BirInst> = [
+        vdw_bool(0, true),
+        vdw_u64(2, 0),
+        vdw_unit(3),
+    ]
+    for si: u64 in 0..n_bufs {
+        b0_insts.push(vdw_inst(.BufSlice { dst: 1, elem_ty: 2, place: vdw_place(si.to_u32()), start: 2, end: 2, writable: true, bounds: .Checked }))
+    }
+    let blocks: Vec<compiler.BirBlock> = [vdw_blk(0, b0_insts, vdw_jmp(1))]
+    // 40 sequential diamonds: each `head` branches to `arm` (opaque call) or directly to `join`.
+    for d: u64 in 0..n_diamonds {
+        let head = 1 + d * 2
+        let arm = head + 1
+        let join = head + 2
+        blocks.push(vdw_blk(head.to_u32(), [
+            vdw_inst(.Call { dst: 3, callee: 9, args: [] }),
+        ], vdw_br(0, arm.to_u32(), join.to_u32())))
+        blocks.push(vdw_blk(arm.to_u32(), [
+            vdw_inst(.Call { dst: 3, callee: 9, args: [] }),
+        ], vdw_jmp(join.to_u32())))
+    }
+    // Final block: unproved Checked BufGet on lazily-cleared slot 0, then proves len-guarded BufGet on slot 1.
+    let tail = (1 + n_diamonds * 2).to_u32()
+    let ok_bb = tail + 1
+    let done_bb = tail + 2
+    blocks.push(vdw_blk(tail, [
+        vdw_inst(.BufGet { dst: 6, source: .Place { place: vdw_place(0) }, index: 2, bounds: .Checked, take: false }),
+        vdw_inst(.BufLen { dst: 4, source: .Place { place: vdw_place(1) } }),
+        vdw_inst(.Binary { dst: 0, operand_ty: 3, op: .Lt, lhs: 2, rhs: 4 }),
+    ], vdw_br(0, ok_bb, done_bb)))
+    blocks.push(vdw_blk(ok_bb, [
+        vdw_inst(.BufGet { dst: 6, source: .Place { place: vdw_place(1) }, index: 2, bounds: .Checked, take: false }),
+    ], vdw_jmp(done_bb)))
+    blocks.push(vdw_blk(done_bb, [], .Return { value: 3, origin: .None }))
+
+    let f = vdw_fn(slots, [1, 4, 3, 0, 3, 3, 2], blocks)
+    let cfg = vbx_cfg(f)
+    let st = walk_bir_cfg_once(types, f, cfg, .Infer, [], true, false, false, [], [], [])?
+    // Eager freshening would mint > 64 * 40 * 2 = 5120 roots; lazy clearing keeps it linear in ops.
+    assert st.pool.base_ranges.len() < 600
+    for dv in st.dom_valid { assert !dv }
+    // Slot 1's guarded BufGet in `ok_bb` still upgrades to Proved and passes Mode.Check cleanly.
+    let cand = f.clone()
+    walk_apply_edits(mut cand, st.edits)
+    assert cand.blocks[ok_bb.to_u64()].insts[0].op is .BufGet { bounds: .Proved, .. }
+    let _ = walk_bir_cfg_once(types, cand, cfg, .Check, [], true, false, false, [], [], [])?
+
+    // Walking sequential diamonds directly does not latch `env.tracking` or leak undo trails.
+    let nb = f.blocks.len()
+    let env = vdw_env(f.reg_types.len(), f.slots.len())
+    let pool = bir_pool_new()
+    for si: u64 in 0..f.slots.len() { vb_fresh_slot(types, f, mut pool, mut env, si.to_u32()) }
+    let caps = VbCapMap { all: [], has_mut: false, regs: [], slots: [] }
+    let wi = vb_build_write_info_with(types, f, caps, true, cfg.flags.has_field_alias_hazard, cfg.read_clean_tys)
+    let st_tr = BirWalkState {
+        pool, pred_envs: Vec.filled(nb, Option<PredSnap>.None), pred_uses: Vec.filled(nb, 0u64),
+        pending_join: Vec.filled(nb, false), join_w_off: Vec.filled(nb, 0u64),
+        join_w_end: Vec.filled(nb, 0u64), join_w_slots: [],
+        dom_ne: Vec.filled(nb, 0u64), dom_eu: Vec.filled(nb, 0u64),
+        dom_nsr: Vec.filled(nb, 0u64), dom_valid: Vec.filled(nb, false),
+        block_guard: Vec.filled(nb, Option<u32>.None), dead_block: [], infeasible_block: [], edits: [],
+    }
+    vb_walk_block(types, f, cfg, caps, wi, .Infer, .None, 0, mut env, mut st_tr)?
+    assert !env.tracking && !env.facts.tracking && vdw_trails_empty(env)
+    for dv in st_tr.dom_valid { assert !dv }
+}

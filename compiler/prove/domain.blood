@@ -654,6 +654,11 @@ priv fn vb_is_seq_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
     let c = vb_unwrap_borrow(types, ty).to_u64()
     c < types.len() && (types[c] is compiler.BirTypeNode.Slice || types[c] is compiler.BirTypeNode.Str || types[c] is compiler.BirTypeNode.Buf || types[c] is compiler.BirTypeNode.Array)
 }
+@inline priv fn vb_clear_slot(mut env: BirEnv, slot: u32) {
+    let si = slot.to_u64()
+    if si < env.slot_val.len() && env.slot_val[si] is Option.Some { vb_set_slot_val(mut env, slot, Option.None) }
+    if si < env.slot_bool.len() && env.slot_bool[si] is Option.Some { vb_set_slot_bool(mut env, slot, Option.None) }
+}
 priv fn vb_fresh_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, slot: u32) {
     let idx = slot.to_u64(); if idx >= f.slots.len() { return () }
     let ty = f.slots[idx].ty
@@ -723,6 +728,8 @@ priv fn vb_slot_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, m
     if c < types.len() && types[c] is compiler.BirTypeNode.Array { len, .. } {
         return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
     }
+    if idx >= env.slot_val.len() { return Option.None }
+    if env.slot_val[idx] is Option.None { vb_fresh_slot(types, f, mut pool, mut env, slot) }
     match env.slot_val[idx] { Option.Some { value: a } => { let lr = vb_len_root(types, mut pool, mut env, f.slots[idx].ty, a.root); Option.Some { value: vb_len_of(mut pool, mut env, lr) } }, Option.None => Option.None }
 }
 priv fn vb_reg_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, reg: u32) -> Option<Aff> {
@@ -768,14 +775,22 @@ priv fn vb_field_root_at(mut pool: BirPool, mut env: BirEnv, base: u32, ep: u32)
     vb_field_root_at(mut pool, mut env, base, env.field_epoch)
 }
 
-/// The epoch-scoped field root of the value in `root`, when that value is a plain `root + 0` (an
-/// arithmetic shift of a value has no fields of its own to name).
-priv fn vb_plain_field_root(mut pool: BirPool, mut env: BirEnv, root: u32) -> Option<u32> {
+/// Read-only counterpart of `vb_plain_field_root`: returns `None` instead of lazily materializing
+/// `env.slot_val[root]`, so `Mode.Infer` checks never mutate slot state relative to `Mode.Check`.
+priv fn vb_plain_field_root_ro(mut pool: BirPool, mut env: BirEnv, root: u32) -> Option<u32> {
     let ri = root.to_u64(); if ri >= env.slot_val.len() { return Option.None }
     let Option.Some { value: ra } = env.slot_val[ri] else { return Option.None }
     if ra.offset != 0 || ra.scale != 1 { return Option.None }
     let ep = if vb_slot_is_field_local(pool, root) { vb_slot_ep(env, root) } else { env.field_epoch }
     Option.Some { value: vb_field_root_at(mut pool, mut env, ra.root, ep) }
+}
+
+/// The epoch-scoped field root of the value in `root`, when that value is a plain `root + 0` (an
+/// arithmetic shift of a value has no fields of its own to name).
+priv fn vb_plain_field_root(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, root: u32) -> Option<u32> {
+    let ri = root.to_u64(); if ri >= env.slot_val.len() { return Option.None }
+    if env.slot_val[ri] is Option.None { vb_fresh_slot(types, f, mut pool, mut env, root) }
+    vb_plain_field_root_ro(mut pool, mut env, root)
 }
 
 /// One `Field` step from a field-chain root: the field's shared variable and type, or `None` when
@@ -791,8 +806,8 @@ priv fn vb_field_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut e
 
 /// `(root, ty)` reached by `root` followed by its first `upto` projections when every one is a
 /// `Field`, so a caller never mistakes an index or deref for a field step.
-priv fn vb_place_cur(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<(u32, u32)> {
-    let cur = vb_plain_field_root(mut pool, mut env, root)
+priv fn vb_place_cur(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<(u32, u32)> {
+    let cur = vb_plain_field_root(types, f, mut pool, mut env, root)
     let ty: u32 = 0
     let k: u64 = 0
     while k < upto && k < projs.len() {
@@ -804,9 +819,19 @@ priv fn vb_place_cur(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut en
     match cur { Option.Some { value: c } => Option.Some { value: (c, ty) }, Option.None => Option.None }
 }
 
+/// Read-only counterpart of `vb_field_chain`: does not lazily materialize `env.slot_val[root]`.
+priv fn vb_field_chain_ro(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>) -> Option<u32> {
+    let cur = vb_plain_field_root_ro(mut pool, mut env, root)
+    for p in projs {
+        let compiler.BirProj.Field { field_idx, field_ty } = p else { return Option.None }
+        cur = vb_field_step(types, mut pool, mut env, cur, field_idx, field_ty)
+    }
+    cur
+}
+
 /// The field-chain root of `root` + `projs` when every projection is a `Field`, else `None`.
-priv fn vb_field_chain(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>) -> Option<u32> {
-    let cur = vb_plain_field_root(mut pool, mut env, root)
+priv fn vb_field_chain(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>) -> Option<u32> {
+    let cur = vb_plain_field_root(types, f, mut pool, mut env, root)
     for p in projs {
         let compiler.BirProj.Field { field_idx, field_ty } = p else { return Option.None }
         cur = vb_field_step(types, mut pool, mut env, cur, field_idx, field_ty)
@@ -818,7 +843,7 @@ priv fn vb_field_chain(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut 
 /// (`v.items[i]`, `arena[id]`) proves against the same length its `len()` call mints.
 priv fn vb_place_len_upto(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<Aff> {
     if upto == 0 { return vb_slot_len(types, f, mut pool, mut env, root) }
-    let Option.Some { value: (cur, ty) } = vb_place_cur(types, mut pool, mut env, root, projs, upto) else { return Option.None }
+    let Option.Some { value: (cur, ty) } = vb_place_cur(types, f, mut pool, mut env, root, projs, upto) else { return Option.None }
     let c = vb_unwrap_borrow(types, ty).to_u64(); if c >= types.len() { return Option.None }
     match types[c] {
         compiler.BirTypeNode.Array { len, .. } => Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
@@ -831,12 +856,28 @@ priv fn vb_place_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, 
     vb_place_len_upto(types, f, mut pool, mut env, place.root, place.projections, place.projections.len())
 }
 
+/// Read-only counterpart of `vb_place_len`: returns constant `Array` lengths directly and returns
+/// `None` without materializing `env.slot_val[place.root]` when the root slot is lazily cleared.
+priv fn vb_place_len_ro(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, place: compiler.BirPlace) -> Option<Aff> {
+    let ri = place.root.to_u64()
+    if ri < env.slot_val.len() && env.slot_val[ri] is Option.None {
+        if vb_place_ty_opt(f, place) is Option.Some { value: ty } {
+            let c = vb_unwrap_borrow(types, ty).to_u64()
+            if c < types.len() && types[c] is compiler.BirTypeNode.Array { len, .. } {
+                return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
+            }
+        }
+        return Option.None
+    }
+    vb_place_len(types, f, mut pool, mut env, place)
+}
+
 /// The `Aff` a whole-place field read names (`hdr.count`, `arena.items`), or `None` when the
 /// place steps through an index or deref. Two reads of one field in one epoch name one variable,
 /// so a `i < hdr.count` guard proves the `data[hdr.count]` sites that read it again.
 priv fn vb_load_field(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, place: compiler.BirPlace) -> Option<Aff> {
     if dst.to_u64() >= f.reg_types.len() || place.root.to_u64() >= f.slots.len() { return Option.None }
-    let Option.Some { value: (cur, ty) } = vb_place_cur(types, mut pool, mut env, place.root, place.projections, place.projections.len()) else { return Option.None }
+    let Option.Some { value: (cur, ty) } = vb_place_cur(types, f, mut pool, mut env, place.root, place.projections, place.projections.len()) else { return Option.None }
     if ty != f.reg_types[dst.to_u64()] { return Option.None }
     Option.Some { value: Aff { root: cur, offset: 0 } }
 }

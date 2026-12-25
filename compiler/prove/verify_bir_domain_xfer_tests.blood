@@ -406,7 +406,7 @@ test "vb_transfer_inst_fast and vb_build_write_info agree on writes, exposure, a
     vbx_step_parity(types, slots, regs, [vt_inst(compiler.BirOp.AtomicAddr { dst: 0, place: vt_place_of(2) })], 0, [2], true, true, true)
     let own_drop = compiler.BirInst { op: compiler.BirOp.StorePlace { place: vbx_idx(1, 0, 2), src: 1 }, ownership: Option.Some(compiler.OwnershipOp.Drop { access: compiler.BirMem.Through { at: vt_place_of(0), loan: 0, path: [compiler.BirProj.Deref { elem_ty: 3, mutable: true }] }, flag: Option.None, reuse: Option.None }), origin: Option.None, body_start: 0, body_len: 0 }
     vbx_step_parity(types, slots, regs, [own_drop], 0, [0], true, true, true)
-    // Opaque read-only call clears exposed scalars (incl. bool), freshens exposed non-scalars, keeps epoch.
+    // Opaque read-only call lazily clears exposed scalars (incl. bool) and exposed non-scalars, keeps epoch.
     let exp_f = vt_fn([vt_slot(0, 3), vt_slot(1, 6), vt_slot(2, 3)], [3, 4, 14, 0], [vt_blk(0, [
         vt_inst(compiler.BirOp.MakeStackFn { dst: 2, code: 1, captures: [compiler.BirCallArg.ByPlace { place: vt_place_of(0), convention: compiler.ParamConvention.Inout }] }),
         vt_inst(compiler.BirOp.BufSlice { dst: 1, elem_ty: 2, place: vt_place_of(1), start: 0, end: 0, writable: true, bounds: compiler.Bounds.Checked }),
@@ -418,9 +418,14 @@ test "vb_transfer_inst_fast and vb_build_write_info agree on writes, exposure, a
     for si in 0..3u64 { vb_fresh_slot(types, exp_f, mut ep, mut ee, si.to_u32()) }
     let c_t = BoolArena.push(mut ep.bools, BoolNode.Const { value: true }); ee.slot_bool[0] = Option.Some(c_t)
     let pre1 = ee.slot_val[1]; let pre2 = ee.slot_val[2]; let wbuf: Vec<u32> = []
+    let br_before = ep.base_ranges.len()
     vb_transfer_inst_fast(types, exp_f, ecaps, ewi.scalar_slots, ewi.exposed_slots, mut wbuf, mut ep, mut ee, exp_f.blocks[0].insts[2])
-    assert ee.slot_val[0] is Option.None && ee.slot_bool[0] is Option.None && ee.slot_val[1] is Option.Some { .. }
-    assert !vbx_eq_opt_aff(ee.slot_val[1], pre1) && vbx_eq_opt_aff(ee.slot_val[2], pre2) && ee.field_epoch == 0
+    assert ee.slot_val[0] is Option.None && ee.slot_bool[0] is Option.None && ee.slot_val[1] is Option.None
+    assert ep.base_ranges.len() == br_before + 1 // only dst reg 3 minted; exposed slots stayed lazy
+    assert vbx_eq_opt_aff(ee.slot_val[2], pre2) && ee.field_epoch == 0
+    // Demanding slot 1 (via `vb_slot_len`) lazily mints a fresh root distinct from `pre1`.
+    let _ = vb_slot_len(types, exp_f, mut ep, mut ee, 1)
+    assert ee.slot_val[1] is Option.Some { .. } && !vbx_eq_opt_aff(ee.slot_val[1], pre1)
     // Same-root `OwnershipOp.Fill` trailer does not clobber `StorePlace`'s stored value.
     let k42 = vb_const_u64(mut ep, mut ee, 42); vb_set_reg(mut ee, 0, vbx_aff(k42, 0))
     let store_fill = compiler.BirInst { op: compiler.BirOp.StorePlace { place: vt_place_of(2), src: 0 }, ownership: Option.Some(compiler.OwnershipOp.Fill { access: compiler.BirMem.Root { at: vt_place_of(2) }, src: compiler.BirValueUse.Consume { reg: 0 } }), origin: Option.None, body_start: 0, body_len: 0 }
@@ -3032,9 +3037,13 @@ test "vb_load_slot_to_reg caches lazy scalar reload with rewind and opaque inval
     assert env.slot_val[0] is Option.None
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, vt_inst(compiler.BirOp.LoadPlace { dst: 2, place: vt_place_of(0) }))
     assert !vbx_eq_opt_aff(env.reg_val[2], r_second)
-    // Non-scalar None slot is not cached by LoadPlace.
+    // Non-scalar None slot is also lazily cached by LoadPlace and rewinds cleanly.
     env.slot_val[1] = Option.None
+    let mk_ns = vb_mark(mut env)
+    vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, vt_inst(compiler.BirOp.LoadPlace { dst: 1, place: vt_place_of(1) }))
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, vt_inst(compiler.BirOp.LoadPlace { dst: 2, place: vt_place_of(1) }))
+    assert env.slot_val[1] is Option.Some && vbx_eq_opt_aff(env.reg_val[1], env.reg_val[2]) && vbx_eq_opt_aff(env.slot_val[1], env.reg_val[1])
+    vb_rewind(mut env, mk_ns)
     assert env.slot_val[1] is Option.None
 }
 
@@ -3129,8 +3138,8 @@ test "vb_freshen_field_chain preserves siblings, forwards scalars, and leaves pr
     vb_set_slot_val(mut env, 1, env.slot_val[0])
     let fld_buf = compiler.BirProj.Field { field_idx: 0, field_ty: 6 }
     let fld_u64 = compiler.BirProj.Field { field_idx: 1, field_ty: 3 }
-    let orig_buf = vb_place_cur(types, mut pool, mut env, 0, [fld_buf], 1)
-    let orig_u64 = vb_place_cur(types, mut pool, mut env, 0, [fld_u64], 1)
+    let orig_buf = vb_place_cur(types, f, mut pool, mut env, 0, [fld_buf], 1)
+    let orig_u64 = vb_place_cur(types, f, mut pool, mut env, 0, [fld_u64], 1)
     let k10 = vb_const_u64(mut pool, mut env, 10)
     let caps = vb_cap_map(types, f); let wi = vb_build_write_info(types, f, caps, false); let wbuf: Vec<u32> = []
     // Store k10 + 2 into s.1 (shifted scalar forwarding).
@@ -3138,21 +3147,21 @@ test "vb_freshen_field_chain preserves siblings, forwards scalars, and leaves pr
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env,
         vt_inst(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 0, projections: [fld_u64] }, src: 0 }))
     // Sibling s.0 preserved, s.1 equals 12, and aliased slot 1 still holds orig_u64.
-    assert vb_place_cur(types, mut pool, mut env, 0, [fld_buf], 1) == orig_buf
-    let new_u64 = vb_place_cur(types, mut pool, mut env, 0, [fld_u64], 1)
+    assert vb_place_cur(types, f, mut pool, mut env, 0, [fld_buf], 1) == orig_buf
+    let new_u64 = vb_place_cur(types, f, mut pool, mut env, 0, [fld_u64], 1)
     assert new_u64 != orig_u64
     assert match new_u64 { Option.Some { value: (nr, _) } => FlowFacts.const_i64(env.facts, vbx_aff(nr, 0)) is Option.Some(12), Option.None => false }
-    assert vb_place_cur(types, mut pool, mut env, 1, [fld_u64], 1) == orig_u64
+    assert vb_place_cur(types, f, mut pool, mut env, 1, [fld_u64], 1) == orig_u64
     // BufPush on s.0 preserves sibling s.1 while minting a fresh root for s.0.
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env,
         vt_inst(compiler.BirOp.BufPush { place: compiler.BirPlace { root: 0, projections: [fld_buf] }, elem: 2 }))
-    assert vb_place_cur(types, mut pool, mut env, 0, [fld_buf], 1) != orig_buf
-    assert vb_place_cur(types, mut pool, mut env, 0, [fld_u64], 1) == new_u64
+    assert vb_place_cur(types, f, mut pool, mut env, 0, [fld_buf], 1) != orig_buf
+    assert vb_place_cur(types, f, mut pool, mut env, 0, [fld_u64], 1) == new_u64
     // Shifted scalar whose aff_span is None is not forwarded.
     vb_set_reg(mut env, 0, vbx_aff(k10, -20))
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env,
         vt_inst(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 0, projections: [fld_u64] }, src: 0 }))
-    let after_bad = vb_place_cur(types, mut pool, mut env, 0, [fld_u64], 1)
+    let after_bad = vb_place_cur(types, f, mut pool, mut env, 0, [fld_u64], 1)
     assert after_bad != new_u64
     assert match after_bad { Option.Some { value: (nr, _) } => FlowFacts.const_i64(env.facts, vbx_aff(nr, 0)) is Option.None, Option.None => false }
 }
@@ -4551,6 +4560,8 @@ test "raw-alias hazard matrix, cross-call lent local, ParamBorrow/ParamInout, an
     let r_old = vb_mint(mut p_ti, mut e_ti, Option.None)
     vb_set_slot_val(mut e_ti, 0, Option.Some(vbx_aff(r_old, 0)))
     vb_transfer_inst(types, f_ti, vb_cap_map(types, f_ti), mut p_ti, mut e_ti, f_ti.blocks[0].insts[0])
+    assert e_ti.slot_val[0] is Option.None
+    let _ = vb_slot_len(types, f_ti, mut p_ti, mut e_ti, 0)
     assert e_ti.slot_val[0] is Option.Some(a_new) && a_new.root != r_old
 
     // 9. `vb_ty_is_dyn_seq_deep`, `vb_dst_len_root` OOB, non-minting `vb_dst_len_root_get`, and
