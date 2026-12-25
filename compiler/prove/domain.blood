@@ -69,6 +69,8 @@ pub struct BirPool {
     priv elem_copy_edges: Vec<(u32, u32)> = []
     priv slot_elem_sym: Vec<u64> = []
     priv reserved_bufs: Option<Vec<ReservedBufSlot>> = .None
+    priv lazy_clear_ep: u32 = 0
+    priv lazy_slot_roots: Map<u64, u32> = Map.new()
 }
 
 priv fn bir_pool_new() -> BirPool {
@@ -151,6 +153,8 @@ pub struct BirEnv {
     priv reg_ep: Vec<u32> = []
     priv se_undo: Vec<(u32, u32)> = []
     priv re_undo: Vec<(u32, u32)> = []
+    priv slot_clear_ep: Vec<u32> = []
+    priv sce_undo: Vec<(u32, u32)> = []
     field_epoch: u32 = 0
 }
 
@@ -161,7 +165,7 @@ priv const MAX_NZ_BOUNDS: u64 = 64u64
 @derive(Copy)
 pub struct BirMark {
     spans_len: u64, edges_len: u64, scaled_len: u64, sub_len: u64, mul_len: u64 = 0, priv dmul_len: u64 = 0, add_len: u64 = 0, wrap_len: u64 = 0, cast_len: u64 = 0, cdef_len: u64 = 0, nz_len: u64 = 0,
-    su: u64, eu: u64, scu: u64, rv: u64, rb: u64, sv: u64, sb: u64, priv re: u64 = 0, priv se: u64 = 0,
+    su: u64, eu: u64, scu: u64, rv: u64, rb: u64, sv: u64, sb: u64, priv re: u64 = 0, priv se: u64 = 0, priv sce: u64 = 0,
     prev: bool, field_epoch: u32,
     settled: bool, prop_su: u64, prop_eu: u64, prop_ne: u64, prop_scu: u64, prop_nse: u64, prop_ns: u64, prop_sr: u64,
 }
@@ -582,7 +586,7 @@ priv fn vb_mark(mut env: BirEnv) -> BirMark {
     BirMark {
         spans_len: env.facts.spans.len(), edges_len: env.facts.edges.len(), scaled_len: env.facts.scaled_edges.len(), sub_len: env.facts.sub_rels.len(), mul_len: env.mul_of.len(), dmul_len: env.div_mul_ub.len(), add_len: env.add_gvn.len(), wrap_len: env.wrap_gvn.len(), cast_len: env.cast_gvn.len(), cdef_len: env.const_defs.len(), nz_len: env.nz_bounds.len(),
         su: env.facts.span_undo.len(), eu: env.facts.edge_undo.len(), scu: env.facts.scaled_undo.len(),
-        rv: env.rv_undo.len(), rb: env.rb_undo.len(), sv: env.sv_undo.len(), sb: env.sb_undo.len(), re: env.re_undo.len(), se: env.se_undo.len(), prev, field_epoch: env.field_epoch,
+        rv: env.rv_undo.len(), rb: env.rb_undo.len(), sv: env.sv_undo.len(), sb: env.sb_undo.len(), re: env.re_undo.len(), se: env.se_undo.len(), sce: env.sce_undo.len(), prev, field_epoch: env.field_epoch,
         settled: env.facts.settled, prop_su: env.facts.prop_su, prop_eu: env.facts.prop_eu, prop_ne: env.facts.prop_ne,
         prop_scu: env.facts.prop_scu, prop_nse: env.facts.prop_nse, prop_ns: env.facts.prop_ns, prop_sr: env.facts.prop_sr,
     }
@@ -604,6 +608,7 @@ priv fn vb_rewind(mut env: BirEnv, m: BirMark) {
     vb_unwind(mut env.slot_bool, mut env.sb_undo, m.sb, env.slot_bool.len())
     if env.re_undo.len() > m.re { vb_unwind(mut env.reg_ep, mut env.re_undo, m.re, env.reg_ep.len()) }
     if env.se_undo.len() > m.se { vb_unwind(mut env.slot_ep, mut env.se_undo, m.se, env.slot_ep.len()) }
+    if env.sce_undo.len() > m.sce { vb_unwind(mut env.slot_clear_ep, mut env.sce_undo, m.sce, env.slot_clear_ep.len()) }
     env.tracking = m.prev; env.facts.tracking = m.prev; env.field_epoch = m.field_epoch
     env.facts.settled = m.settled; env.facts.prop_su = m.prop_su; env.facts.prop_eu = m.prop_eu; env.facts.prop_ne = m.prop_ne
     env.facts.prop_scu = m.prop_scu; env.facts.prop_nse = m.prop_nse; env.facts.prop_ns = m.prop_ns; env.facts.prop_sr = m.prop_sr
@@ -654,10 +659,69 @@ priv fn vb_is_seq_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
     let c = vb_unwrap_borrow(types, ty).to_u64()
     c < types.len() && (types[c] is compiler.BirTypeNode.Slice || types[c] is compiler.BirTypeNode.Str || types[c] is compiler.BirTypeNode.Buf || types[c] is compiler.BirTypeNode.Array)
 }
-@inline priv fn vb_clear_slot(mut env: BirEnv, slot: u32) {
+@inline priv fn vb_next_clear_ep(mut pool: BirPool) -> u32 {
+    if pool.lazy_clear_ep == std.u32.MAX { return 0u32 }
+    pool.lazy_clear_ep += 1u32
+    pool.lazy_clear_ep
+}
+@inline priv fn vb_slot_clear_ep(env: BirEnv, slot: u32) -> u32 {
+    let i = slot.to_u64(); if i < env.slot_clear_ep.len() { env.slot_clear_ep[i] } else { 0u32 }
+}
+@inline priv fn vb_set_slot_clear_ep(mut env: BirEnv, slot: u32, ep: u32) {
+    vb_set_ep(mut env.slot_clear_ep, env.slot_val.len(), env.tracking, mut env.sce_undo, slot, ep)
+}
+/// Read-only slot lookup: returns `env.slot_val[slot]`, or when lazily cleared, the canonical root
+/// already materialized in `pool.lazy_slot_roots` for `(slot, env.slot_clear_ep[slot])` without
+/// mutating `env` or minting a new root.
+@inline priv fn vb_slot_val_ro(pool: BirPool, env: BirEnv, slot: u32) -> Option<Aff> {
+    let si = slot.to_u64()
+    if si >= env.slot_val.len() { return Option.None }
+    match env.slot_val[si] {
+        Option.Some { value } => Option.Some { value }
+        Option.None => {
+            let ep = vb_slot_clear_ep(env, slot)
+            if ep == 0u32 || pool.lazy_slot_roots.len() == 0u64 { return Option.None }
+            match pool.lazy_slot_roots.get_cloned((si << 32) | ep.to_u64()) {
+                Option.Some { value: v } => Option.Some { value: Aff { root: v, offset: 0 } }
+                Option.None => Option.None
+            }
+        }
+    }
+}
+@inline priv fn vb_clear_slot(pool: BirPool, mut env: BirEnv, slot: u32, clear_ep: u32) {
     let si = slot.to_u64()
     if si < env.slot_val.len() && env.slot_val[si] is Option.Some { vb_set_slot_val(mut env, slot, Option.None) }
     if si < env.slot_bool.len() && env.slot_bool[si] is Option.Some { vb_set_slot_bool(mut env, slot, Option.None) }
+    if vb_slot_is_field_local(pool, slot) && (env.field_epoch != 0u32 || env.slot_ep.len() > 0) { vb_set_slot_ep(mut env, slot, env.field_epoch) }
+    vb_set_slot_clear_ep(mut env, slot, clear_ep)
+}
+/// Materialize a lazily-cleared slot (`env.slot_val[slot] is Option.None`), reusing the canonical
+/// root for `(slot, env.slot_clear_ep[slot])` so rewound branches and downstream joins under the
+/// same clear epoch share one root without eager minting.
+priv fn vb_materialize_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, slot: u32) {
+    let idx = slot.to_u64(); if idx >= f.slots.len() || idx >= env.slot_val.len() { return () }
+    if env.slot_val[idx] is Option.Some { return () }
+    let ep = vb_slot_clear_ep(env, slot)
+    if ep != 0u32 {
+        let key = (idx << 32) | ep.to_u64()
+        if pool.lazy_slot_roots.len() > 0u64 {
+            if pool.lazy_slot_roots.get_cloned(key) is Option.Some { value: v } {
+                vb_sync_ranges(pool, mut env)
+                vb_set_slot_val(mut env, slot, Option.Some { value: Aff { root: v, offset: 0 } })
+                return ()
+            }
+        }
+        let ty = f.slots[idx].ty
+        let v = vb_mint(mut pool, mut env, vb_ty_span(types, ty))
+        let c = vb_unwrap_borrow(types, ty).to_u64()
+        if c < types.len() && types[c] is compiler.BirTypeNode.Array { len, .. } {
+            { let cv = vb_const_u64(mut pool, mut env, len.to_u64()); vb_pool_set(mut pool.len_of, v.to_u64(), move Aff { root: cv, offset: 0 }) }
+        }
+        pool.lazy_slot_roots.insert(key, v)
+        vb_set_slot_val(mut env, slot, Option.Some { value: Aff { root: v, offset: 0 } })
+        return ()
+    }
+    vb_fresh_slot(types, f, mut pool, mut env, slot)
 }
 priv fn vb_fresh_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, slot: u32) {
     let idx = slot.to_u64(); if idx >= f.slots.len() { return () }
@@ -702,6 +766,9 @@ priv fn vb_fresh_reg(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, 
 @inline priv fn vb_len_root(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, ty: u32, root: u32) -> u32 {
     if pool.field_alias_hazard && vb_ty_is_dyn_seq_deep(types, ty, false) { vb_field_root(mut pool, mut env, root) } else { root }
 }
+@inline priv fn vb_len_root_get(types: Vec<compiler.BirTypeNode>, pool: BirPool, env: BirEnv, ty: u32, root: u32) -> Option<u32> {
+    if pool.field_alias_hazard && vb_ty_is_dyn_seq_deep(types, ty, false) { vb_field_root_get(pool, root, env.field_epoch) } else { Option.Some { value: root } }
+}
 
 @inline priv fn vb_dst_len_root(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, root: u32) -> Option<u32> {
     if !pool.field_alias_hazard { return Option.Some { value: root } }
@@ -729,7 +796,7 @@ priv fn vb_slot_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, m
         return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
     }
     if idx >= env.slot_val.len() { return Option.None }
-    if env.slot_val[idx] is Option.None { vb_fresh_slot(types, f, mut pool, mut env, slot) }
+    if env.slot_val[idx] is Option.None { vb_materialize_slot(types, f, mut pool, mut env, slot) }
     match env.slot_val[idx] { Option.Some { value: a } => { let lr = vb_len_root(types, mut pool, mut env, f.slots[idx].ty, a.root); Option.Some { value: vb_len_of(mut pool, mut env, lr) } }, Option.None => Option.None }
 }
 priv fn vb_reg_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, reg: u32) -> Option<Aff> {
@@ -775,22 +842,28 @@ priv fn vb_field_root_at(mut pool: BirPool, mut env: BirEnv, base: u32, ep: u32)
     vb_field_root_at(mut pool, mut env, base, env.field_epoch)
 }
 
-/// Read-only counterpart of `vb_plain_field_root`: returns `None` instead of lazily materializing
-/// `env.slot_val[root]`, so `Mode.Infer` checks never mutate slot state relative to `Mode.Check`.
+/// Read-only counterpart of `vb_plain_field_root`: resolves any already-materialized canonical root
+/// without mutating `env.slot_val` or minting a new root, so `Mode.Infer` checks never diverge from
+/// `Mode.Check`.
 priv fn vb_plain_field_root_ro(mut pool: BirPool, mut env: BirEnv, root: u32) -> Option<u32> {
-    let ri = root.to_u64(); if ri >= env.slot_val.len() { return Option.None }
-    let Option.Some { value: ra } = env.slot_val[ri] else { return Option.None }
+    let Option.Some { value: ra } = vb_slot_val_ro(pool, env, root) else { return Option.None }
     if ra.offset != 0 || ra.scale != 1 { return Option.None }
     let ep = if vb_slot_is_field_local(pool, root) { vb_slot_ep(env, root) } else { env.field_epoch }
-    Option.Some { value: vb_field_root_at(mut pool, mut env, ra.root, ep) }
+    match vb_field_root_get(pool, ra.root, ep) {
+        Option.Some { value: v } => { vb_sync_ranges(pool, mut env); Option.Some { value: v } }
+        Option.None => Option.None
+    }
 }
 
 /// The epoch-scoped field root of the value in `root`, when that value is a plain `root + 0` (an
 /// arithmetic shift of a value has no fields of its own to name).
 priv fn vb_plain_field_root(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, root: u32) -> Option<u32> {
     let ri = root.to_u64(); if ri >= env.slot_val.len() { return Option.None }
-    if env.slot_val[ri] is Option.None { vb_fresh_slot(types, f, mut pool, mut env, root) }
-    vb_plain_field_root_ro(mut pool, mut env, root)
+    if env.slot_val[ri] is Option.None { vb_materialize_slot(types, f, mut pool, mut env, root) }
+    let Option.Some { value: ra } = env.slot_val[ri] else { return Option.None }
+    if ra.offset != 0 || ra.scale != 1 { return Option.None }
+    let ep = if vb_slot_is_field_local(pool, root) { vb_slot_ep(env, root) } else { env.field_epoch }
+    Option.Some { value: vb_field_root_at(mut pool, mut env, ra.root, ep) }
 }
 
 /// One `Field` step from a field-chain root: the field's shared variable and type, or `None` when
@@ -856,15 +929,38 @@ priv fn vb_place_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, 
     vb_place_len_upto(types, f, mut pool, mut env, place.root, place.projections, place.projections.len())
 }
 
-/// Read-only counterpart of `vb_place_len`: returns constant `Array` lengths directly and returns
-/// `None` without materializing `env.slot_val[place.root]` when the root slot is lazily cleared.
+/// Read-only counterpart of `vb_place_len`: returns constant `Array` lengths directly and resolves
+/// any already-materialized canonical lazy root/length without mutating `env.slot_val` or minting.
 priv fn vb_place_len_ro(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, place: compiler.BirPlace) -> Option<Aff> {
     let ri = place.root.to_u64()
     if ri < env.slot_val.len() && env.slot_val[ri] is Option.None {
+        if place.projections.len() == 0 {
+            if ri >= f.slots.len() { return Option.None }
+            let ty = f.slots[ri].ty
+            let c = vb_unwrap_borrow(types, ty).to_u64()
+            if c < types.len() && types[c] is compiler.BirTypeNode.Array { len, .. } {
+                return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
+            }
+            let Option.Some { value: a } = vb_slot_val_ro(pool, env, place.root) else { return Option.None }
+            let Option.Some { value: lr } = vb_len_root_get(types, pool, env, ty, a.root) else { return Option.None }
+            if lr.to_u64() < pool.len_of.len() && pool.len_of[lr.to_u64()] is Option.Some { value: la } {
+                vb_sync_ranges(pool, mut env)
+                return Option.Some { value: la }
+            }
+            return Option.None
+        }
         if vb_place_ty_opt(f, place) is Option.Some { value: ty } {
             let c = vb_unwrap_borrow(types, ty).to_u64()
             if c < types.len() && types[c] is compiler.BirTypeNode.Array { len, .. } {
                 return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
+            }
+            if c < types.len() && (types[c] is compiler.BirTypeNode.Slice || types[c] is compiler.BirTypeNode.Str || types[c] is compiler.BirTypeNode.Buf) {
+                let Option.Some { value: cur } = vb_field_chain_ro(types, mut pool, mut env, place.root, place.projections) else { return Option.None }
+                let Option.Some { value: lr } = vb_len_root_get(types, pool, env, ty, cur) else { return Option.None }
+                if lr.to_u64() < pool.len_of.len() && pool.len_of[lr.to_u64()] is Option.Some { value: la } {
+                    vb_sync_ranges(pool, mut env)
+                    return Option.Some { value: la }
+                }
             }
         }
         return Option.None

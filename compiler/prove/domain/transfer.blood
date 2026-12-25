@@ -32,16 +32,18 @@ priv fn vb_freshen_field_chain(types: Vec<compiler.BirTypeNode>, f: compiler.Bir
         if !(projs[i] is compiler.BirProj.Field { field_idx, .. } && field_idx < 65536u64) { return false }
     }
     let ri = root.to_u64(); if ri >= env.slot_val.len() { return false }
-    if env.slot_val[ri] is Option.None {
+    let Option.Some { value: ra } = vb_slot_val_ro(pool, env, root) else {
         if n == 1 && leaf_val is Option.Some { value: nv } {
             vb_fresh_slot(types, f, mut pool, mut env, root)
             let Option.Some { value: new_b0 } = vb_plain_field_root(types, f, mut pool, mut env, root) else { return true }
             let compiler.BirProj.Field { field_idx: f0, .. } = projs[0] else { return true }
             vb_field_val_push(mut pool, new_b0, f0, nv)
+        } else {
+            let cep = vb_next_clear_ep(mut pool)
+            vb_clear_slot(pool, mut env, root, cep)
         }
         return true
     }
-    let Option.Some { value: ra } = env.slot_val[ri] else { return false }
     if ra.offset != 0 || ra.scale != 1 { return false }
     let ep = if vb_slot_is_field_local(pool, root) { vb_slot_ep(env, root) } else { env.field_epoch }
     let old_b0_opt: Option<u32> = vb_field_root_get(pool, ra.root, ep)
@@ -437,7 +439,21 @@ priv fn vb_widen_dst_len_u64(types: Vec<compiler.BirTypeNode>, f: compiler.BirFu
 
 @inline priv fn vb_load_slot_to_reg(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, slot: u32, cache: bool) {
     let su = slot.to_u64()
-    match env.slot_val[su] {
+    let val_opt = match env.slot_val[su] {
+        .Some(a) => Option.Some { value: a }
+        .None => match vb_slot_val_ro(pool, env, slot) {
+            .Some(a) => {
+                vb_sync_ranges(pool, mut env)
+                if cache { vb_set_slot_val(mut env, slot, Option.Some { value: a }) }
+                Option.Some { value: a }
+            }
+            .None => if cache {
+                vb_materialize_slot(types, f, mut pool, mut env, slot)
+                env.slot_val[su]
+            } else { Option<Aff>.None }
+        }
+    }
+    match val_opt {
         .Some(a) => {
             vb_set_reg(mut env, dst, a)
             if env.field_epoch != 0u32 && pool.slot_field_local.len() > 0 && a.scale == 1 && a.offset == 0 {
@@ -446,23 +462,7 @@ priv fn vb_widen_dst_len_u64(types: Vec<compiler.BirTypeNode>, f: compiler.BirFu
                 vb_set_reg_ep(mut env, dst, vb_pack_reg_ep(ep, loc))
             }
         }
-        .None => if cache {
-            // Exposed and join-havocked slots are lazily cleared to `None` instead of eagerly
-            // minting per call/join. Write the fresh value back via `vb_fresh_slot` (tracked in
-            // `sv_undo`) so consecutive loads before the next write or opaque op share one root.
-            vb_fresh_slot(types, f, mut pool, mut env, slot)
-            match env.slot_val[su] {
-                .Some(a) => {
-                    vb_set_reg(mut env, dst, a)
-                    if env.field_epoch != 0u32 && pool.slot_field_local.len() > 0 && a.scale == 1 && a.offset == 0 {
-                        let loc = vb_slot_is_field_local(pool, slot)
-                        let ep = if loc { vb_slot_ep(env, slot) } else { env.field_epoch }
-                        vb_set_reg_ep(mut env, dst, vb_pack_reg_ep(ep, loc))
-                    }
-                }
-                .None => vb_fresh_reg(types, f, mut pool, mut env, dst)
-            }
-        } else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+        .None => vb_fresh_reg(types, f, mut pool, mut env, dst)
     }
     if su < env.slot_bool.len() { vb_set_reg_bool(mut env, dst, env.slot_bool[su]) }
 }
@@ -938,13 +938,16 @@ priv fn vb_transfer_inst_fast(types: Vec<compiler.BirTypeNode>, f: compiler.BirF
         // slots while preserving a bare `StorePlace`'s own newly written value (and owned dyn-seq len).
         let keep = if op_opaque || own_opaque { Option<u32>.None } else { keep_slot }
         if inst.op is compiler.BirOp.AtomicAddr { place, .. } { vb_fresh_slot(types, f, mut pool, mut env, place.root) }
-        for s in scalar_slots {
-            if keep is Option.Some(ks) && ks == s { continue }
-            vb_clear_slot(mut env, s)
-        }
-        for s in exposed_slots {
-            if keep is Option.Some(ks) && ks == s { continue }
-            vb_clear_slot(mut env, s)
+        if scalar_slots.len() > 0 || exposed_slots.len() > 0 {
+            let cep = vb_next_clear_ep(mut pool)
+            for s in scalar_slots {
+                if keep is Option.Some(ks) && ks == s { continue }
+                vb_clear_slot(pool, mut env, s, cep)
+            }
+            for s in exposed_slots {
+                if keep is Option.Some(ks) && ks == s { continue }
+                vb_clear_slot(pool, mut env, s, cep)
+            }
         }
         // A call whose every place argument is read-only, over values that cannot reach interior
         // memory, cannot rewrite any field it was not handed mutably, so field reads stay the same

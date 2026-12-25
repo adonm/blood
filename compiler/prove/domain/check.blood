@@ -353,7 +353,7 @@ priv fn vb_projs_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut e
     // length their own `len()` mints. An index or deref ends the chain for good.
     let plain_len = vb_plain_field_root_ro(mut pool, mut env, root)
     let cur_len: Option<u32> = if base.len() == 0 {
-        match (if root.to_u64() < env.slot_val.len() { env.slot_val[root.to_u64()] } else { Option<Aff>.None }) {
+        match vb_slot_val_ro(pool, env, root) {
             Option.Some { value: a } => Option.Some { value: a.root }, Option.None => Option.None
         }
     } else { vb_field_chain_ro(types, mut pool, mut env, root, base) }

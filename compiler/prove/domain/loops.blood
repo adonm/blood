@@ -293,7 +293,7 @@ priv fn vb_head_inv_aff(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
         compiler.BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => {
             let si = place.root.to_u64()
             if si < written.len() && !written[si] && si < j_env.slot_val.len() {
-                if j_env.slot_val[si] is Option.None { vb_fresh_slot(types, f, mut pool, mut j_env, place.root) }
+                if j_env.slot_val[si] is Option.None { vb_materialize_slot(types, f, mut pool, mut j_env, place.root) }
                 j_env.slot_val[si]
             } else { Option.None }
         }

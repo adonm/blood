@@ -3027,12 +3027,17 @@ test "vb_load_slot_to_reg caches lazy scalar reload with rewind and opaque inval
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, vt_inst(compiler.BirOp.LoadPlace { dst: 1, place: vt_place_of(0) }))
     assert env.slot_val[0] is Option.Some && vbx_eq_opt_aff(env.reg_val[0], env.reg_val[1]) && vbx_eq_opt_aff(env.slot_val[0], env.reg_val[0])
     let r_first = env.reg_val[0]
+    // An opaque call inside the rewound arm bumps clear_ep and yields a distinct root that does not leak past rewind.
+    vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, f.blocks[0].insts[1])
+    vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, vt_inst(compiler.BirOp.LoadPlace { dst: 2, place: vt_place_of(0) }))
+    let r_inner_call = env.reg_val[2]
+    assert !vbx_eq_opt_aff(r_inner_call, r_first)
     vb_rewind(mut env, mk)
     assert env.slot_val[0] is Option.None
-    // Reload again, then confirm a second opaque call invalidates it and produces a distinct root.
+    // Reloading under the same clear epoch reuses the canonical root (`r_first`), while a second opaque call mints a distinct root.
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, vt_inst(compiler.BirOp.LoadPlace { dst: 0, place: vt_place_of(0) }))
     let r_second = env.reg_val[0]
-    assert !vbx_eq_opt_aff(r_second, r_first)
+    assert vbx_eq_opt_aff(r_second, r_first) && !vbx_eq_opt_aff(r_second, r_inner_call)
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, f.blocks[0].insts[1])
     assert env.slot_val[0] is Option.None
     vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut wbuf, mut pool, mut env, vt_inst(compiler.BirOp.LoadPlace { dst: 2, place: vt_place_of(0) }))
