@@ -381,7 +381,7 @@ pub const TARGET_PROFILES: [TargetProfile; 19] = [
     apple_arm64_profile(LlvmTarget.Aarch64Watchos, TargetOsKind.WatchOs),
     apple_arm64_profile(LlvmTarget.Aarch64WatchosSimulator, TargetOsKind.WatchOsSimulator),
     TargetProfile { target: LlvmTarget.Aarch64Android, arch: TargetArch.Aarch64, os: TargetOsKind.Android, ptr_width: PtrWidth.B64, c_abi: CAbi.Aapcs64, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext: CBoolExt.None, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.BionicErrno, endian: Endian.Little },
-    TargetProfile { target: LlvmTarget.XtensaEsp32s3, arch: TargetArch.Xtensa, os: TargetOsKind.EspIdf, ptr_width: PtrWidth.B32, c_abi: CAbi.Wasm32, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.Omitted, errno: ErrnoKind.BionicErrno, endian: Endian.Little },
+    TargetProfile { target: LlvmTarget.XtensaEsp32s3, arch: TargetArch.Xtensa, os: TargetOsKind.EspIdf, ptr_width: PtrWidth.B32, c_abi: CAbi.Xtensa, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.Omitted, errno: ErrnoKind.BionicErrno, endian: Endian.Little },
 ]
 
 /// The zero-based index of `t` in `TARGET_PROFILES`.

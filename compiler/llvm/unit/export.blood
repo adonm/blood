@@ -830,7 +830,7 @@ priv fn export_c_ret_sig(
             let bx = c_bool_ext_for(target)
             (if bx.len() > 0 { "$bx i1" } else { "i1" }, "i1")
         }
-        ExportRet.Scalar { scalar } | ExportRet.EnumTag { scalar } => { let ext = c_extension_for(target, scalar); let lty = llvm_scalar(scalar); (if ext.len() > 0 { "$ext $lty" } else { lty.clone() }, lty) }
+        ExportRet.Scalar { scalar } | ExportRet.EnumTag { scalar } => { let ext = c_ret_extension_for(target, scalar); let lty = llvm_scalar(scalar); (if ext.len() > 0 { "$ext $lty" } else { lty.clone() }, lty) }
         ExportRet.Handle { .. } => ("ptr", "ptr")
         ExportRet.TargetInt { kind, signed } => {
             let scalar = c_target_int_scalar(target, kind, signed)
@@ -1388,7 +1388,14 @@ pub fn export_c_abi(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, plan: 
     let slots: Vec<CSlot> = Vec.new()
     for p in plan.params {
         slots.push(match p {
-            ExportParam.Scalar { scalar } => if scalar_row(scalar).float { CSlot.Sse } else { CSlot.Gpr { n: 1 } }
+            ExportParam.Scalar { scalar } => {
+                let wide = scalar_layout(scalar).size == 8
+                if scalar_row(scalar).float {
+                    if wide { CSlot.Sse64 } else { CSlot.Sse }
+                } else {
+                    if wide { CSlot.Gpr64 } else { CSlot.Gpr { n: 1 } }
+                }
+            }
             ExportParam.StructVal { def, .. } => CSlot.Rec { def }
             ExportParam.Slice { .. } => CSlot.Gpr { n: 2 }
             ExportParam.Bool | ExportParam.ScalarPtr { .. } | ExportParam.BoolPtr | ExportParam.EnumTag { .. }
