@@ -18,8 +18,8 @@ UI_LINUX_DEP_LIB("freetype");
 #include <strings.h>
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_TRUETYPE_TABLES_H
+#include <freetype/freetype.h>
+#include <freetype/tttables.h>
 #include <hb.h>
 #include <hb-ft.h>
 
