@@ -80,17 +80,17 @@ priv fn maybe_attach_buf_tls_store(mut out: str, mut fe: FnEmitter, rt_mode: RtM
     }
 }
 
-/// One `store` (with the accessor's own narrowing) for a writable cell. On a native `--cdylib`,
-/// storing a non-null block into `STATE_ARENA_BASE` binds this thread to the arena exit hook
-/// (`@__blood_arena_thread_attach`), so adopting a block registers its foreign-thread teardown at
-/// the adoption site itself.
+/// One `store` (with the accessor's own narrowing) for a writable cell. In a library with an
+/// exit hook, storing a non-null block into `STATE_ARENA_BASE` binds this thread to the arena
+/// exit hook (`@__blood_arena_thread_attach`), so adopting a block registers its foreign-thread
+/// teardown at the adoption site itself.
 priv fn state_cell_set(mut out: str, mut fe: FnEmitter, cell: StateCell, val: u32, rt_mode: RtMode, target: LlvmTarget) {
     let n = fresh_tmp(mut fe)
     let p = state_cell_addr(mut out, mut fe, cell, n)
     let v = reg_ssa(fe, val)
     if cell.width == 0 {
         emit_ir2(mut out, fe, "  %scv_~n = inttoptr i64 ~0 to ptr\n  store ptr %scv_~n, ptr ~1, align ~p\n", n, v, p)
-        if cell.slot == std.rt.STATE_ARENA_BASE && cdylib_firewall(rt_mode, target) {
+        if cell.slot == std.rt.STATE_ARENA_BASE && rt_uses_thread_exit_hook(rt_mode, target) {
             emit_thread_attach_if_nz(mut out, mut fe, rt_mode, n, v)
         }
     } else if cell.width == 4 {

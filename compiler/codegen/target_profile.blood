@@ -542,6 +542,10 @@ pub fn compiler.target_is_wasm(t: LlvmTarget) -> bool { target_profile(t).is_was
 @budget(max_heap_allocs: 0)
 pub fn compiler.target_is_freestanding(t: LlvmTarget) -> bool { target_profile(t).is_freestanding() }
 
+/// Whether `t` targets ESP-IDF (embedded FreeRTOS/newlib on Xtensa or RISC-V).
+@budget(max_heap_allocs: 0)
+pub fn compiler.target_is_esp_idf(t: LlvmTarget) -> bool { target_profile(t).os is TargetOsKind.EspIdf }
+
 /// The blame metadata section spelling (empty when omitted on Windows and freestanding wasm32).
 pub fn TargetProfile.blame_section_name(p: TargetProfile) -> str {
     match p.blame_section {

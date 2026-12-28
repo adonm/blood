@@ -51,6 +51,14 @@ pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
     mode is RtMode.Library && !target_is_wasm(target) && !target_is_freestanding(target)
 }
 
+/// Whether a `RtMode.Library` runs Blood on threads/tasks it does not own and must bind an exit
+/// hook to release their per-thread state: native `--cdylib`/`--staticlib` hosts and ESP-IDF
+/// FreeRTOS tasks, where task deletion runs the `pthread_key` destructor on the idle or deleting
+/// task. The ESP-IDF runtime installs the hook itself without the per-export trap firewall.
+pub fn rt_uses_thread_exit_hook(mode: RtMode, target: LlvmTarget) -> bool {
+    cdylib_firewall(mode, target) || (mode is RtMode.Library && target_is_esp_idf(target))
+}
+
 /// The `jmp_buf` every guarded `--cdylib` `@export` / `@c_fn` wrapper reserves (`signal_safe`
 /// callbacks, bare runtime hooks ([[bare_runtime_export_hook]]) and provably trap-free pure leaves omit
 /// it): a superset of every supported target's `jmp_buf` (glibc x86_64 writes 200 bytes, aarch64

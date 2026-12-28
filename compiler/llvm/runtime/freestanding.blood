@@ -106,7 +106,7 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     out.push("\n")
     push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false, target })
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
-    push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
+    push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release, Option<UnitSym>.None)
     push_freestanding_unwind_and_jobs(mut out, link)
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" }\n")
@@ -704,7 +704,7 @@ priv fn push_freestanding_reset_clone_stack(mut out: str, free_mode: Freestandin
     push_ir_fn(mut out, "define private void @__blood_wasm_reset_clone_stack() cold #0", blocks)
 }
 
-priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link: str, mode: RtMode, frame: FreestandingExportFrame, arena_release: Option<UnitSym>) {
+priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link: str, mode: RtMode, frame: FreestandingExportFrame, arena_release: Option<UnitSym>, buf_flush: Option<UnitSym>) {
     let tls = rt_tls_model(mode, target)
     push_rt_global_def(mut out, mode, target, link, "@__blood_dead_head", "null")
     out.push("@__blood_dead_len = private ${tls} global i64 0, align 8\n")
@@ -788,10 +788,14 @@ priv fn push_freestanding_cell_and_arena(mut out: str, target: LlvmTarget, link:
         Option.Some { value: rel } => ["call fastcc i8 ${rel.raw}()", "store ptr null, ptr %base_p, align 4", "store i64 0, ptr %wm_p, align 8", "call void @free(ptr %base)", "br label %done"]
         Option.None => ["store ptr null, ptr %base_p, align 4", "store i64 0, ptr %wm_p, align 8", "call void @free(ptr %base)", "br label %done"]
     }
+    let flush_call: str = match buf_flush {
+        Option.Some { value: bf } => "call fastcc i8 ${bf.raw}()\n"
+        Option.None => ""
+    }
     push_ir_fn(mut out, "define ${link}void @__blood_arena_foreign_exit() noinline #0", [
         ("entry", ["%base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)", "%wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)", "%base = load ptr, ptr %base_p, align 4", "%none = icmp eq ptr %base, null", "br i1 %none, label %done, label %free_block"]),
         ("free_block", free_block),
-        ("done", ["ret void"]),
+        ("done", ["${flush_call}  ret void"]),
     ])
     if frame is FreestandingExportFrame.Tracked {
         out.push("@__blood_export_frame = ${link}${tls} global ptr null, align 8\n")

@@ -237,7 +237,7 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
             v
         }
         .Release => {
-            let v: Vec<str> = if espidf { ["-Os"] } else { ["-O3"] }
+            let v: Vec<str> = ["-O3"]
             let mode: blood.drive_core.LtoMode = if espidf {
                 blood.drive_core.LtoMode.Off
             } else if wasm && !(lto is blood.drive_core.LtoMode.Off) {
@@ -259,6 +259,13 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         out.push("-fno-vectorize")
         out.push("-fno-slp-vectorize")
         out.push("-fomit-frame-pointer")
+        // Our scalar SIMD lowering keeps vector comparisons as `<N x i8>`, but -O3 can still
+        // rebuild a small `<N x i1>` from scalar lane selects; esp-clang 19.1.2's Xtensa backend
+        // cannot select their boolean registers, so keep them off with `-bool`.
+        out.push("-Xclang")
+        out.push("-target-feature")
+        out.push("-Xclang")
+        out.push("-bool")
     }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)

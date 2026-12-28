@@ -4,6 +4,9 @@
 /// diagnostics while delegating heap allocation and libc primitives directly to ESP-IDF's native
 /// newlib + FreeRTOS `heap_caps` allocator (`malloc`/`memalign`/`free`/`memcpy`/`memset`/`abort`),
 /// avoiding symbol collisions and allowing allocations to span SRAM and PSRAM safely across cores.
+/// Runtime thread-locals compile with `-femulated-tls` into a heap block per task on first touch;
+/// the per-task arena is bound to a `pthread_key` whose destructor frees it by address on task
+/// exit (ESP-IDF may run that destructor on the idle or deleting task).
 namespace compiler;
 
 /// Native ESP-IDF runtime emission seam for `RtInput`.
@@ -27,7 +30,8 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     let layout = shard_layout(target)
     let link = rt_visibility(rt.mode)
     // Omit shared mutable export-frame lists so concurrent Core 0 / Core 1 FreeRTOS tasks
-    // calling pure @export entry points stay 100% lock-free with zero .tbss stack overhead.
+    // calling pure @export entry points stay 100% lock-free with zero .tbss stack overhead
+    // (thread-local runtime state lives in emulated TLS, allocated per task on the heap).
     let frame: FreestandingExportFrame = FreestandingExportFrame.Omitted
     let out = str_cap_seed(48000u64, "source_filename = \"blood\"\n; Native ESP-IDF ${triple} runtime\n")
     out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
@@ -55,7 +59,9 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     out.push("declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) readonly nounwind\n")
     out.push("declare i32 @strcmp(ptr nocapture readonly, ptr nocapture readonly) readonly nounwind\n")
     out.push("declare ptr @memchr(ptr readonly, i32, i32) readonly nounwind\n")
-    out.push("declare ptr @__errno() nounwind\n\n")
+    out.push("declare ptr @__errno() nounwind\n")
+    out.push("declare i32 @pthread_key_create(ptr, ptr) nounwind\n")
+    out.push("declare i32 @pthread_setspecific(i32, ptr) nounwind\n\n")
 
     // Runtime globals (without wasm linear-memory globals).
     let empty_pages = FreestandingPageSource {
@@ -65,6 +71,8 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
         grow_to_blocks: [("entry", ["ret i1 false"])],
     }
     push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, FreestandingHostExports.Omitted, empty_pages)
+    out.push("@__blood_arena_key = ${link}global i32 0, align 4\n")
+    out.push("@__blood_arena_key_ok = ${link}global i8 0, align 1\n")
 
     // Native ESP-IDF allocator bridges (thread-safe across Core 0 + Core 1, SRAM + PSRAM).
     // Always enforce >= 16-byte alignment because ESP-IDF newlib `malloc` only guarantees 4-byte
@@ -87,11 +95,64 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     ])
     out.push("define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0 {\nentry:\n  ret void\n}\n")
     out.push("define ${link}void @__blood_rt_write_err_escaped(ptr %p, i64 %len, ptr %alphabet) cold noinline #0 {\nentry:\n  ret void\n}\n")
-    out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  ret void\n}\n")
+    // The pthread key's value is this task's arena block address, or null. ESP-IDF runs the key
+    // destructor on whichever task cleans up a deleted `xTaskCreate` task (the idle task or the
+    // deleting task), whose thread-locals are someone else's; the destructor therefore frees the
+    // block and its tail lists from `%v` alone, never through a thread-local.
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0", [
+        ("entry", ["%vnull = icmp eq ptr %v, null", "br i1 %vnull, label %done, label %check_cap"]),
+        ("check_cap", ["%cap64 = load i64, ptr @__blood_arena_cap, align 8", "%small = icmp ult i64 %cap64, ${std.rt.ARENA_TAIL_BYTES}", "br i1 %small, label %block, label %tagged"]),
+        ("tagged", [
+            "%cap = trunc i64 %cap64 to i32",
+            "%end = getelementptr inbounds i8, ptr %v, i32 %cap",
+            "%tag_p = getelementptr inbounds i8, ptr %end, i32 -16",
+            "%tag = load i64, ptr %tag_p, align 8",
+            "%v32 = ptrtoint ptr %v to i32",
+            "%v64 = zext i32 %v32 to i64",
+            "%want = xor i64 %v64, ${std.rt.ARENA_TAIL_TAG}",
+            "%is_tagged = icmp eq i64 %tag, %want",
+            "br i1 %is_tagged, label %lists, label %block",
+        ]),
+        ("lists", [
+            "%chain_p = getelementptr inbounds i8, ptr %end, i32 -8",
+            "%chain = load i64, ptr %chain_p, align 8",
+            "%spare_p = getelementptr inbounds i8, ptr %end, i32 -24",
+            "%spares = load i64, ptr %spare_p, align 8",
+            "br label %next",
+        ]),
+        ("next", [
+            "%cur = phi i64 [ %chain, %lists ], [ %prev, %segment ], [ %spares, %swap ]",
+            "%left = phi i64 [ %spares, %lists ], [ %left, %segment ], [ 0, %swap ]",
+            "%some = icmp ne i64 %cur, 0",
+            "br i1 %some, label %segment, label %swap_or_end",
+        ]),
+        ("segment", [
+            "%cur32 = trunc i64 %cur to i32",
+            "%seg = inttoptr i32 %cur32 to ptr",
+            "%prev_p = getelementptr inbounds i8, ptr %seg, i32 ${std.rt.SLAB_OFF_PREV}",
+            "%prev = load i64, ptr %prev_p, align 8",
+            "call void @free(ptr %seg)",
+            "br label %next",
+        ]),
+        ("swap_or_end", ["%more = icmp ne i64 %left, 0", "br i1 %more, label %swap, label %block"]),
+        ("swap", ["br label %next"]),
+        ("block", ["call void @free(ptr %v)", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_attach() noinline #0", [
+        ("entry", ["br label %retry"]),
+        ("retry", ["%st = load atomic i8, ptr @__blood_arena_key_ok acquire, align 1", "%ready = icmp eq i8 %st, 2", "br i1 %ready, label %bind, label %claim"]),
+        ("claim", ["%kx = cmpxchg ptr @__blood_arena_key_ok, i8 0, i8 1 acq_rel acquire", "%won = extractvalue { i8, i1 } %kx, 1", "br i1 %won, label %create, label %retry"]),
+        ("create", ["%rc = call i32 @pthread_key_create(ptr @__blood_arena_key, ptr @__blood_arena_thread_dtor)", "%ok = icmp eq i32 %rc, 0", "br i1 %ok, label %created, label %fail"]),
+        ("created", ["store atomic i8 2, ptr @__blood_arena_key_ok release, align 1", "br label %bind"]),
+        ("fail", ["store atomic i8 0, ptr @__blood_arena_key_ok release, align 1", "br label %done"]),
+        ("bind", ["%key = load i32, ptr @__blood_arena_key, align 4", "%bp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)", "%base = load ptr, ptr %bp, align 4", "%sr = call i32 @pthread_setspecific(i32 %key, ptr %base)", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
     out.push("define ${link}void @__blood_trap_guard_reset() noinline #0 {\nentry:\n  ret void\n}\n")
     push_freestanding_multi3(mut out, link)
     push_freestanding_f16_libcalls(mut out, link)
-    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, target)
+    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: true }, target)
     out.push("\n")
     push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: false, target })
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
@@ -99,8 +160,23 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
         Option.Some { value: rel } => "  %r = call fastcc i8 ${rel.raw}()\n"
         Option.None => ""
     }
+    let flush_sym: Option<UnitSym> = match rt.buf_flush_sym {
+        Option.Some { value: bf } => {
+            ensure_rt_decl(mut out, bf.raw, "declare ${link}fastcc i8 ${bf.raw}() #0")
+            Option.Some { value: bf.clone() }
+        }
+        Option.None => Option.None,
+    }
     out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 4\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${scratch_rel}  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
-    push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
+    push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release, flush_sym)
+    // The C hooks the generated header declares, defined once here so ESP-IDF firmware can call
+    // them like any native Blood static library.
+    out.push("@.blood_empty_msg = private constant [1 x i8] zeroinitializer, align 1\n")
+    out.push("define i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
+    out.push("define void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  call void @__blood_arena_thread_attach()\n  ret void\n}\n\n")
+    out.push("define i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
+    out.push("define ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  ret ptr @.blood_empty_msg\n}\n\n")
+    out.push("define i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
     push_freestanding_unwind_and_jobs(mut out, link)
     let suffix = target_cpu_attr_suffix(rt.target_attrs)
     out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"none\" \"no-realign-stack\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" \"no-realign-stack\" }\n")

@@ -69,8 +69,15 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
             out.push("-fms-runtime-lib=dll")
             out.push("-ffile-compilation-dir=.")
             out.push("-fdebug-compilation-dir=.")
-        } else if pt.is_elf() && !pt.is_espidf() {
-            out.push("-fPIC")
+        } else if pt.is_elf() {
+            if pt.is_espidf() {
+                // FreeRTOS puts static TLS on every task's stack (too much for small tasks) and
+                // esp-clang's Xtensa assembler rejects `@TPOFF`: emulate TLS so each task lazily
+                // allocates only the thread-local state it touches on the heap.
+                out.push("-femulated-tls")
+            } else {
+                out.push("-fPIC")
+            }
         }
     }
     out

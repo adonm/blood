@@ -978,6 +978,13 @@ priv fn export_framed_wrapper(
     spec: ExportFrameSpec, move ret_inst: str, move trap_zero: Vec<str>,
 ) -> str {
     if spec.track_arena { track_tls(mut e.memo, ["@__blood_arena_base", "@__blood_arena_wm"]) }
+    // A library with a thread-exit hook (native `--cdylib` or ESP-IDF FreeRTOS tasks) keeps the
+    // arena block with the thread between calls and gives back only the overflow above the
+    // watermark; the hook frees the block when the thread or task ends. Other modes free it here.
+    let keep_arena: bool = spec.firewall || rt_uses_thread_exit_hook(spec.rt_mode, target)
+    if keep_arena && !spec.firewall {
+        e.traps.sites.push(decl_row("@__blood_arena_scratch_reset", "declare ${rt_visibility(spec.rt_mode)}void @__blood_arena_scratch_reset() noinline nounwind"))
+    }
     let pal = ptr_bytes(pw)
     let owned_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_OWNED)
     let skip_arena_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_SKIP)
@@ -1054,16 +1061,17 @@ priv fn export_framed_wrapper(
         inner.push("br i1 %has_arena, label %arena_exit, label %done")
     }
     blocks.push((if spec.firewall { "head" } else { "entry" }, inner))
-    // A program and a host-export build give a block a foreign thread opened back; an embedded
-    // library keeps it with the thread and gives back only the overflow above the watermark.
+    // A program and a host-export build give a block a foreign thread opened back; a library
+    // with a thread-exit hook (`keep_arena`: native `--cdylib` and ESP-IDF tasks) keeps it with
+    // the thread and gives back only the overflow above the watermark.
     if spec.track_arena {
-        let release_label: str = if spec.firewall { "release" } else { "do_free" }
+        let release_label: str = if keep_arena { "release" } else { "do_free" }
         let arena_exit: Vec<str> = [
             "call void @__blood_arena_restore(i64 %wm_in)",
             "br i1 %arena_owned, label %$release_label, label %done",
         ]
         blocks.push(("arena_exit", arena_exit))
-        push_export_release(mut blocks, spec.firewall, release_label)
+        push_export_release(mut blocks, keep_arena, release_label)
     }
     // The frame is popped last: a trap while the arena is restored or released still finds it, so the
     // unwind frees the arena and clears `@__blood_draining` rather than leaving them set.
