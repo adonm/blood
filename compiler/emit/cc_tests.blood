@@ -48,6 +48,41 @@ test "a cross-target C compile drops the host identity's CPU and target flags" {
     assert !plan.c_flags.contains("-march=x86-64-v3")
 }
 
+test "ESP-IDF release flags emulate TLS, use -O3, and stay non-PIC" {
+    let target = "xtensa-esp-unknown-elf"
+    let esp = cc_identity_probed("clang", target, blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Full)
+    assert esp.flags.contains("-femulated-tls")
+    assert esp.flags.contains("-O3") && !esp.flags.contains("-Os") && esp.flags.contains("-mcpu=esp32s3")
+    assert esp.flags.contains("-fno-vectorize") && esp.flags.contains("-fno-slp-vectorize")
+    let bool_flag = for i in 0..esp.flags.len() {
+        if i + 3u64 < esp.flags.len() && esp.flags[i] == "-Xclang" && esp.flags[i + 1u64] == "-target-feature" && esp.flags[i + 2u64] == "-Xclang" && esp.flags[i + 3u64] == "-bool" { break true }
+    } else { false }
+    assert bool_flag
+    assert !esp.flags.contains("-fPIC") && !esp.flags.contains("-flto=thin") && !esp.flags.contains("-flto=full") && !esp.flags.contains("-faddrsig")
+    let x64 = cc_identity_probed("clang", "x86_64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Off)
+    assert !x64.flags.contains("-femulated-tls") && x64.flags.contains("-fPIC")
+    assert !cc_identity_for_target(esp, blood.drive_core.LINUX_X64).flags.contains("-femulated-tls")
+    provide { std.os.Libc } {
+        assert !dev_build_in_process_for(target)
+        assert !test_build_in_process_for(target)
+        assert !release_build_in_process_with(target, .Off, .Off)
+    }
+}
+
+test "a stack variable aligned past Xtensa's stack is placed inside a larger one" {
+    let kept = "  %a = alloca i64, align 8\n  %b = alloca [2 x i64], align 16, !dbg !4\n"
+    assert emit_ir_xtensa_stack(kept) == kept
+    let got = emit_ir_xtensa_stack("entry:\n$kept  %slot_2 = alloca %S_1, align 64, !dbg !7\n  ret void\n")
+    assert got == "entry:\n$kept  %slot_2.room = alloca { %S_1, [64 x i8] }, align 16\n  %slot_2.at = ptrtoint ptr %slot_2.room to i32\n  %slot_2.up = add i32 %slot_2.at, 63\n  %slot_2.lo = and i32 %slot_2.up, -64\n  %slot_2 = inttoptr i32 %slot_2.lo to ptr\n  ret void\n"
+}
+
+test "no Xtensa function trusts a stack alignment its frame does not give" {
+    let got = emit_ir_xtensa_stack("attributes #0 = { nounwind \"frame-pointer\"=\"none\" }\nattributes #1 = { cold }\n")
+    assert got == "attributes #0 = { nounwind \"frame-pointer\"=\"none\" \"no-realign-stack\" }\nattributes #1 = { cold }\n"
+    // Idempotent when already present.
+    assert emit_ir_xtensa_stack(got) == got
+}
+
 /// A Release ThinLTO link reads the identity as it compiles for the plan's target: an x86-64
 /// identity linking an AArch64 plan never hands the LTO backend `-mcpu=x86-64-v3`, and its
 /// ThinLTO cache is keyed by the retargeted identity, not the host one.
@@ -721,14 +756,14 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
 }
 
 /// The dynamic UCRT is Windows' own; the reproducible-build flags follow COFF.
-test "cc_identity_flags gives the UCRT flag to Windows, reproducible-build flags to COFF and -fPIC to ELF" {
+test "cc_identity_flags gives the UCRT flag to Windows, reproducible-build flags to COFF and -fPIC to hosted ELF" {
     for p in compiler.TARGET_PROFILES {
         let purposes: [blood.drive_core.EmitPurpose; 3] = [.Dev, .Test, .Release]
         for purpose in purposes {
             let flags = cc_identity_flags(purpose, p.triple(), "", .Off)
             assert flags.contains(WINDOWS_UCRT_FLAG) == p.is_windows()
             for rf in COFF_REPRO_FLAGS { assert flags.contains(rf) == p.is_coff() }
-            assert flags.contains("-fPIC") == (p.obj_format is .Elf)
+            assert flags.contains("-fPIC") == (p.obj_format is .Elf && !(p.os is .EspIdf))
             if p.is_windows() {
                 let k = COFF_NATIVE_FORWARD_FLAGS.len()
                 let n = flags.len()
@@ -2059,7 +2094,7 @@ test "Windows COFF flag keys compiler identity, keeps backing eligible, and zero
             match blood.drive_core.physical_host_target().arch() {
                 .X86_64 => ("x86_64-pc-windows-msvc", 0x64, 0x86)
                 .Aarch64 => ("aarch64-pc-windows-msvc", 0x64, 0xaa)
-                .Wasm32 => return
+                .Wasm32 | .Xtensa => return
             }
         let cc_path = blood.drive_core.cc_program()
         if !blood.drive_core.link_cc_is_clang(cc_path) { return }

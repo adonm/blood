@@ -4148,6 +4148,34 @@ test "lane_def_at checks block id and emit_lane_swizzle handles sub-16-byte widt
     assert out.contains("<8 x i8>")
 }
 
+test "Xtensa swizzle sweeps each 16-byte group with scalar predicates" {
+    let f = ir_probe_fn(0, [], [], 0, [0, 0, 0], [], 2)
+    let fe = plain_frame()
+    fe.target = LlvmTarget.XtensaEsp32s3
+    fe.frame = ValueFrame { slots: [], regs: ["%r_0", "%r_1", "%r_2"], next: 0 }
+    let out = ""
+    let parts = LaneEmit { lane_text: "i8", width: 32, float: false, scalar: BirScalar.U8, align: 16 }
+    emit_lane_swizzle(mut out, mut fe, f, SimdIsa.Generic, parts, 2, 0, 1)
+    assert out.contains("%sw_l_0_16_0 = extractelement <32 x i8> ")
+    assert out.contains("%sw_c_0_16_15 = icmp eq i8 %sw_idx_0_16, 15")
+    assert !out.contains("getelementptr")
+    assert !out.contains("shufflevector")
+}
+
+test "Xtensa allows LLVM to decline forced inlining of wide swizzles" {
+    let w = simd_probe_nibble_swizzle_wire()
+    let host = ir_probe_unit(w, [])?
+    host.function.always_inline = true
+    assert emit_fn_unit(host)?.contains(" alwaysinline ")
+
+    w.target = "xtensa-esp-unknown-elf"
+    let esp = ir_probe_unit(w, [])?
+    esp.function.always_inline = true
+    let ir = emit_fn_unit(esp)?
+    assert ir.contains(" inlinehint ")
+    assert !ir.contains(" alwaysinline ")
+}
+
 /// Reference scan for the nearest earlier definition of `reg` within `at`'s own block.
 priv fn lane_prior_def(f: BirFunction, at: Option<InstPosition>, reg: u32) -> Option<InstPosition> {
     let .Some(pos) = at else { return .None }

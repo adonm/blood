@@ -1295,17 +1295,17 @@ priv fn has_emit_row_text(rows: Vec<EmitRow>, key: str, want: str) -> bool {
     } else { false }
 }
 
-test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 18 targets" {
-    assert TARGET_PROFILES.len == 18u64
+test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all targets" {
     let common_c: Vec<str> = ["printf", "fflush", "_exit", "malloc", "free", "memcmp", "strcmp", "strtoll", "strtoull", "strtod"]
     let posix_c: Vec<str> = ["dprintf", "dup2", "posix_memalign"]
-    let rebuilt: Vec<EmitRow> = Vec.with_capacity(23u64)
+    let rebuilt: Vec<EmitRow> = Vec.with_capacity(24u64)
     for i in 0..TARGET_PROFILES.len {
         let target = TARGET_PROFILES[i].target
         let win = target_is_windows(target)
         let ptr = target_ptr_width(target)
         let got = base_unit_c_decls_for(target)
-        let want_len: u64 = if win { 20u64 } else { 23u64 }
+        let esp = target_is_esp_idf(target)
+        let want_len: u64 = if win { 20u64 } else if esp { 24u64 } else { 23u64 }
         assert got.len() == want_len
         for j in 0..got.len() {
             assert got[j].kind is RowKind.Declare { kind: DeclKind.RuntimeFn }
@@ -1314,6 +1314,7 @@ test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 18
         rebuilt.clear()
         push_c_decls(mut rebuilt, common_c, target)
         if !win { push_c_decls(mut rebuilt, posix_c, target) }
+        if esp { rebuilt.push(c_decl("memalign", "declare noalias ptr @memalign(i32, i32) nounwind\n")) }
         rebuilt.push(c_decl("llvm.assume", DECL_ASSUME))
         rebuilt.push(c_decl("llvm.memcpy.p0.p0.i64", DECL_MEMCPY))
         rebuilt.push(c_decl("llvm.memmove.p0.p0.i64", DECL_MEMMOVE))

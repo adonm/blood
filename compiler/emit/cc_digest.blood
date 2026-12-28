@@ -26,7 +26,8 @@ priv fn emit_cc_digest_from_identity(cc_path: str, cc: CcIdentity) -> CcDigestIn
 /// `BLOOD_LTO` (thin or full) or PGO knob (`BLOOD_PGO_GENERATE`, `BLOOD_PGO_USE`) keeps them
 /// whatever else is set, and a missing library falls back to them. WebAssembly Release stays
 /// on clang children: its `-flto=thin` bitcode feeds `wasm-ld --lto-O3`, and libLLVM emits
-/// objects, never bitcode, so switching it would silently drop ThinLTO. On Linux hosts, Native Dev
+/// objects, never bitcode, so switching it would silently drop ThinLTO. ESP-IDF always uses
+/// esp-clang to apply its Xtensa-specific TLS and target feature flags. On Linux hosts, Native Dev
 /// targeting non-COFF/non-Wasm/non-Android follows the same default (`BLOOD_DEV_CC=clang` or a
 /// pinned `BLOOD_CC` keep clang children; `BLOOD_DEV_CC=libllvm` opts in on eligible POSIX targets
 /// even when `BLOOD_CC` is pinned; macOS, Windows, other non-Linux hosts, Wasm targets, Android
@@ -79,7 +80,7 @@ priv fn emit_cc_in_process_with_knobs(purpose: blood.drive_core.EmitPurpose, tar
 /// (such as `"DEV_CC"` or `"TEST_CC"`).
 priv fn build_in_process_for(target: str, knob_suffix: str) -> bool needs { std.os.Libc } {
     let .Some(pt) = cc_target_resolved(target) else { return false }
-    if std.os.windows() || pt.is_coff() || pt.is_wasm() || pt.is_android() { return false }
+    if std.os.windows() || pt.is_coff() || pt.is_wasm() || pt.is_android() || pt.is_espidf() { return false }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
     if knob == "libllvm" { return true }
     if !std.os.linux() { return false }
@@ -115,9 +116,9 @@ priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode
     let .Some(pt) = cc_target_resolved(target) else { return false }
     // COFF targets link through lld-link and this path is unmeasured there: keep clang.
     if std.os.windows() || pt.is_coff() { return false }
-    // Wasm Release is a ThinLTO link of clang bitcode and Android targets compile through the NDK
-    // clang matching its sibling ld.lld; keep clang instead of host libLLVM.
-    if pt.is_wasm() || pt.is_android() { return false }
+    // Wasm uses clang bitcode for ThinLTO, Android needs the matching NDK clang, and ESP-IDF
+    // needs esp-clang and its Xtensa codegen flags.
+    if pt.is_wasm() || pt.is_android() || pt.is_espidf() { return false }
     // `BLOOD_LTO` (thin or full) emits bitcode for the LTO link; libLLVM writes objects, so keep clang.
     if !(lto is blood.drive_core.LtoMode.Off) { return false }
     // PGO instruments or reads a profile in clang's own pipeline; libLLVM runs neither, so keep clang.

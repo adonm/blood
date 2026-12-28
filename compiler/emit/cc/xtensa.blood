@@ -1,0 +1,52 @@
+/// Repairs LLVM IR that LLVM's Xtensa backend miscompiles on ESP32-S3.
+namespace blood.emit;
+
+/// The alignment Xtensa's windowed calling convention gives the stack pointer (`a1`).
+priv const XTENSA_STACK_ALIGN: u64 = 16
+
+/// Prepares `ir` for LLVM's Xtensa backend: [[emit_ir_xtensa_allocas]] manually aligns stack
+/// allocations exceeding Xtensa's 16-byte stack alignment, and `"no-realign-stack"` prevents
+/// LLVM from promoting buffers touched by 32-byte vectors to `align 32` (which causes the Xtensa
+/// backend to fold `buf + 16` into `buf | 16` on a 16-byte-aligned frame).
+pub fn emit_ir_xtensa_stack(ir: str) -> str {
+    let rewritten = emit_ir_xtensa_allocas(ir)
+    if rewritten.contains("\"no-realign-stack\"") { return rewritten }
+    let fp = "\"frame-pointer\"=\"none\""
+    std.text.replace(rewritten, fp, "$fp \"no-realign-stack\"")
+}
+
+/// Rewrites every `alloca` with `, align N` where `N > 16` into a 16-byte-aligned padded
+/// allocation aligned manually at runtime. LLVM's Xtensa backend aligns frames for over-aligned
+/// allocas by adjusting `a1` after `entry`, corrupting caller-saved registers and stack arguments.
+@overflow(trap)
+priv fn emit_ir_xtensa_allocas(ir: str) -> str {
+    let mark = " = alloca "
+    let out: std.text.Builder = std.text.Builder.new()
+    let copied: u64 = 0
+    let at: u64 = 0
+    while std.text.find_sub_in(ir, at, ir.len, mark) is .Some(eq) {
+        let eol = emit_ir_line_end(ir, eq)
+        at = eol
+        let ty_at = eq + mark.len
+        let Option.Some(al) = std.text.find_sub_in(ir, ty_at, eol, ", align ") else { continue }
+        let align: u64 = 0
+        let end = al + 8
+        while end < eol && ir.byte(end) >= '0' && ir.byte(end) <= '9' {
+            align = align * 10 + (ir.byte(end) - '0').to_u64()
+            end += 1
+        }
+        if align <= XTENSA_STACK_ALIGN { continue }
+        let name_at = eq
+        while name_at > 0 && ir.byte(name_at - 1) != ' ' && ir.byte(name_at - 1) != '\n' { name_at -= 1 }
+        let name = std.text.get_view(ir, name_at, eq) ?? ""
+        let ty = std.text.get_view(ir, ty_at, al) ?? ""
+        out.push_str_range(ir, copied, name_at - copied)
+        out.push_str("$name.room = alloca { $ty, [$align x i8] }, align ${XTENSA_STACK_ALIGN}\n")
+        out.push_str("  $name.at = ptrtoint ptr $name.room to i32\n  $name.up = add i32 $name.at, ${align - 1}\n")
+        out.push_str("  $name.lo = and i32 $name.up, -$align\n  $name = inttoptr i32 $name.lo to ptr")
+        copied = eol
+    }
+    if copied == 0 { return ir.clone() }
+    out.push_str_range(ir, copied, ir.len - copied)
+    std.text.Builder.finish(move out)
+}

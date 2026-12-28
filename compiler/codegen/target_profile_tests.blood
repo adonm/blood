@@ -18,3 +18,10 @@ test "c_target_int_bits gives size_t the pointer width on every TARGET_PROFILES 
         assert c_target_int_bits(profile.target, .Size) == ptr_bytes(profile.ptr_width) * 8
     }
 }
+
+test "ESP-IDF C target-sized integers are 32-bit" {
+    let target = LlvmTarget.XtensaEsp32s3
+    for kind in [CTargetIntKind.Long, CTargetIntKind.Size, CTargetIntKind.Nfds, CTargetIntKind.Off] {
+        assert c_target_int_bits(target, kind) == 32
+    }
+}

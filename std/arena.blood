@@ -450,11 +450,11 @@ priv linear struct SlabGuard {}
 priv fn SlabGuard.open() -> SlabGuard { SlabGuard {} }
 priv fn SlabGuard.close(move g: SlabGuard) { let SlabGuard {} = g; }
 
-/// Chained 1 MiB slab bump allocator backed by `std.rt.slab_*`.
+/// Chained slab bump allocator backed by `std.rt.slab_*`.
 ///
-/// Allocates in 1 MiB segments (`std.rt.ARENA_SLAB_BYTES`) with 3-instruction fast-path bumping,
-/// chaining fresh segments only on overflow; `reset` frees overflow segments and rewinds the base
-/// 1 MiB slab for zero-syscall reuse, and `free` releases the entire chain.
+/// Bumps through 1 MiB segments (64 KiB on RTOS and freestanding targets), chaining fresh segments
+/// on overflow. `reset` frees overflow segments and rewinds the base slab for zero-syscall reuse;
+/// `free` releases the entire chain.
 ///
 /// Linear via `guard`: a chain is one owned resource, so copying it (two `free`s on one chain,
 /// then a use-after-free) or dropping it without `free` (a silent 1 MiB+ leak) is a check error.

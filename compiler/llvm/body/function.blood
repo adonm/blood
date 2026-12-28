@@ -147,6 +147,18 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
     false
 }
 
+/// One wide byte swizzle expands to a 16-way scalar sweep per output byte on Xtensa.
+/// Forcing several copies into a caller (as in UTF-8 validation) can break Espressif
+/// LLVM's long-branch lowering. Let its inliner account for the expanded body instead.
+priv fn has_wide_swizzle(types: [BirTypeNode], ops: [BirOp]) -> bool {
+    for op in ops {
+        if op is BirOp.LaneOp { kind: LaneOpKind.Swizzle, ty, .. }
+            && types[ty.to_u64()] is BirTypeNode.Simd { width, .. }
+            && width > 16u32 { return true }
+    }
+    false
+}
+
 /// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.
 /// Answers the definition's typed header; `e.out` then holds the body from its first line.
 pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
@@ -164,7 +176,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let f = c.f
     // `@cold` outranks every size tier: the body stays out of line and LLVM lays its callers'
     // paths into it as unlikely. `IrFnDef.cold` writes `cold noinline` (`push_ir_fn_def`).
-    let attrs: str = if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { match run.inline_attr {
+    let inline_attrs: str = if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { match run.inline_attr {
         InlineAttr.Always => "alwaysinline "
         InlineAttr.Hint => "inlinehint "
         InlineAttr.Auto => if f.always_inline { "alwaysinline " } else if f.inline_hint { "inlinehint " } else {
@@ -176,6 +188,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
             else { "" }
         }
     } }
+    let attrs = if inline_attrs == "alwaysinline " && c.target is LlvmTarget.XtensaEsp32s3
+        && has_wide_swizzle(m.types.view_of(), ops.view_of()) { "inlinehint " } else { move inline_attrs }
     let fn_sym: str = memo_fn_symbol(m, e.memo, f.def)?
     let sp = function_subprogram(mut e, run, m)?
     let blocks = function_debug_blocks(f)

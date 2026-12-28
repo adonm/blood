@@ -38,15 +38,17 @@ priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
     let pt_opt = cc_parsed_target(t)
     let is_x86_64 = t.starts_with("x86_64") || (pt_opt is Option.Some { value: pt } && pt.arch() is compiler.TargetArch.X86_64)
     let is_arm64 = t.starts_with("aarch64") || t.starts_with("arm64") || (pt_opt is Option.Some { value: pt } && pt.arch() is compiler.TargetArch.Aarch64)
+    let is_xtensa = t.starts_with("xtensa") || (pt_opt is Option.Some { value: pt } && pt.arch() is compiler.TargetArch.Xtensa)
     let is_wasm = cc_target_is_wasm(t)
     if ov != "" {
         if ov == "generic" || ov == "none" { return Option<str>.None }
         if ov.starts_with("-") { return Option<str>.Some { value: ov } }
         if is_x86_64 { return Option<str>.Some { value: "-march=$ov" } }
-        if is_arm64 { return Option<str>.Some { value: "-mcpu=$ov" } }
+        if is_arm64 || is_xtensa { return Option<str>.Some { value: "-mcpu=$ov" } }
         if is_wasm { return Option<str>.Some { value: "-m$ov" } }
         return Option<str>.None
     }
+    if is_xtensa { return Option<str>.Some { value: "-mcpu=esp32s3" } }
     if is_wasm { return Option<str>.Some { value: "-msimd128" } }
     if is_x86_64 && (std.text.contains(t, "linux") || std.text.contains(t, "windows") || std.text.contains(t, "apple")) { return Option<str>.Some { value: "-march=x86-64-v3" } }
     if is_arm64 {
@@ -159,7 +161,7 @@ priv fn cc_flag_is_target_bound(f: str) -> bool {
         || f == "-arch" || f == "-target-arch-variant"
         || f == "-darwin-target-variant" || f == "-darwin-target-variant-triple"
         || f.starts_with("-Xarch_")
-        || f == "-fPIC"
+        || f == "-fPIC" || f == "-femulated-tls"
 }
 
 /// The flags `p`'s OS and object format require of every `.ll` and C compile, in argv order:
@@ -228,8 +230,13 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         Option.Some { value: pt } => pt.is_wasm()
         Option.None => false
     }
-    let apple = match cc_target_resolved(target) {
+    let target_info = cc_target_resolved(target)
+    let apple = match target_info {
         Option.Some { value: pt } => blood.drive_core.link_apple_os(pt) is Option.Some
+        Option.None => false
+    }
+    let espidf = match target_info {
+        Option.Some { value: pt } => pt.is_espidf()
         Option.None => false
     }
     let out: Vec<str> = match purpose {
@@ -240,7 +247,7 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         }
         .Release => {
             let v: Vec<str> = ["-O3"]
-            if blood.drive_core.lto_clang_flag(lto) is .Some(flag) { v.push(flag) }
+            if !espidf && blood.drive_core.lto_clang_flag(lto) is .Some(flag) { v.push(flag) }
             emit_cc_cpu_flags(target, resolved, mut v)
             v
         }
@@ -250,10 +257,22 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
             if !out.contains(wf) { out.push(wf.clone()) }
         }
     }
+    if espidf {
+        out.push("-fno-vectorize")
+        out.push("-fno-slp-vectorize")
+        out.push("-fomit-frame-pointer")
+        // Our scalar SIMD lowering keeps vector comparisons as `<N x i8>`, but -O3 can still
+        // rebuild a small `<N x i1>` from scalar lane selects; esp-clang 19.1.2's Xtensa backend
+        // cannot select their boolean registers, so keep them off with `-bool`.
+        out.push("-Xclang")
+        out.push("-target-feature")
+        out.push("-Xclang")
+        out.push("-bool")
+    }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
-        // and warns on its align-1 atoms; omit -faddrsig on Mach-O targets alongside wasm.
-        if (wasm || apple) && f == "-faddrsig" { continue }
+        // and warns on its align-1 atoms; skip it on Mach-O, WebAssembly and ESP-IDF.
+        if (wasm || apple || espidf) && f == "-faddrsig" { continue }
         out.push(f.clone())
     }
     out
@@ -272,6 +291,7 @@ priv fn cc_cpu_override() -> str {
 pub fn cc_lto_mode_for(cc_path: str, target: str, requested: blood.drive_core.LtoMode, elf_lld: blood.drive_core.LinkLld) -> blood.drive_core.LtoMode {
     if requested is blood.drive_core.LtoMode.Off || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.LtoMode.Off }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt.is_espidf() { return blood.drive_core.LtoMode.Off }
     match pt.obj_format() {
         .Wasm | .MachO | .Coff => requested
         .Elf => if elf_lld is .Absent { .Off } else { requested }
@@ -290,6 +310,7 @@ pub fn cc_lto_policy_for(cc_path: str, target: str, purpose: blood.drive_core.Em
 /// are honored.
 pub fn cc_lto_policy_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, override_lto: Option<blood.drive_core.LtoMode>) -> blood.drive_core.LtoMode needs { std.os.Libc } {
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt.is_espidf() { return .Off }
     if pt.is_wasm() && purpose is blood.drive_core.EmitPurpose.Release && override_lto is Option.None && blood.drive_core.link_cc_is_clang(cc_path) {
         return blood.drive_core.LtoMode.Thin
     }
@@ -305,6 +326,7 @@ pub fn cc_lto_policy_with(cc_path: str, target: str, purpose: blood.drive_core.E
 /// on whether an Android host clang has an `ld.lld` and may emit LTO.
 pub fn cc_lto_policy_with_raw(raw_cc: str, resolved_cc: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, override_lto: Option<blood.drive_core.LtoMode>) -> blood.drive_core.LtoMode needs { std.os.Libc } {
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt.is_espidf() { return .Off }
     if raw_cc == resolved_cc || !pt.is_elf() {
         return cc_lto_policy_with(resolved_cc, target, purpose, kind, override_lto)
     }
