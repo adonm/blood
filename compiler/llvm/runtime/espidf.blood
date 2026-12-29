@@ -30,12 +30,12 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
         fail BodyGap { reason: "ESP-IDF runtime requires an ESP-IDF target, got ${rt.target}" }
     }
     let triple = target_profile(target).triple()
-    let layout = shard_layout(target)
     let link = rt_visibility(rt.mode)
     // The per-export trap firewall is not armed on ESP-IDF. All task state is in emulated TLS.
     let frame: FreestandingExportFrame = FreestandingExportFrame.Omitted
     let out = str_cap_seed(48000u64, "source_filename = \"blood\"\n; Native ESP-IDF ${triple} runtime\n")
-    out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
+    push_target_header(mut out, target, triple)
+    out.push("\n")
 
     // Core LLVM intrinsics and native ESP-IDF newlib declarations.
     push_freestanding_intrinsics(mut out, [])

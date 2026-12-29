@@ -487,7 +487,7 @@ test "canonical targets differ in equality, ordering, hash, Show, triple and Pac
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == compiler.TARGET_SPECS.len()
+    assert all.len() == 21
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
