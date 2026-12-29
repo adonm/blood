@@ -291,6 +291,13 @@ pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, o
             BirBinOp.BitAnd => "and"
             BirBinOp.BitXor | BirBinOp.Ne => "xor"
             BirBinOp.Eq => {
+                if fe.target is LlvmTarget.XtensaEsp32s3 {
+                    let ones = lane_splat_const("i8", w, "1")
+                    emit_ir3(mut out, fe, "  %lnb_x_~n = xor ~0 ~1, ~2\n", n, vt, lv, rv)
+                    emit_ir2(mut out, fe, "  %lnb_z_~n = xor ~0 %lnb_x_~n, ~1\n", n, vt, ones)
+                    bind_lane_vec(mut out, fe, dst, vt, "%lnb_z_$n", 1)
+                    return
+                }
                 emit_ir3(mut out, fe, "  %lnb_c_~n = icmp eq ~0 ~1, ~2\n", n, vt, lv, rv)
                 emit_ir2(mut out, fe, "  %lnb_z_~n = zext ~0 %lnb_c_~n to ~1\n", n, bt, vt)
                 bind_lane_vec(mut out, fe, dst, vt, "%lnb_z_$n", 1)

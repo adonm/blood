@@ -128,6 +128,10 @@ test "target_cpu_attr_suffix and unit_attrs_for stamp target-cpu/target-features
     let arm = unit_attrs_for(UnitUnwind.None, LlvmTarget.Aarch64MacOs, TargetCpuAttrs { cpu: "generic", features: "+v8.2a,+dotprod,+lse" })
     assert arm.contains("\"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"generic\" \"target-features\"=\"+v8.2a,+dotprod,+lse\" }\n")
 
+    let esp = unit_attrs_for(UnitUnwind.None, LlvmTarget.XtensaEsp32s3, TargetCpuAttrs {})
+    assert esp.starts_with("attributes #0 = { nounwind \"frame-pointer\"=\"none\" \"no-realign-stack\" ")
+    assert !esp.contains("probe-stack") && !esp.contains("stack-probe-size") && !esp.contains("warn-stack-size")
+
     let rt_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, target_attrs: TargetCpuAttrs { cpu: "x86-64-v3" } })?
     assert rt_ir.contains("\"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" \"warn-stack-size\"=\"16777216\" \"target-cpu\"=\"x86-64-v3\" }\n")
 }
@@ -333,13 +337,14 @@ test "unit_stack_probe_attrs covers every LlvmTarget and lowers to real probes i
         LlvmTarget.Aarch64TvosSimulator, LlvmTarget.Aarch64Xros,
         LlvmTarget.Aarch64XrosSimulator, LlvmTarget.Aarch64Watchos,
         LlvmTarget.Aarch64WatchosSimulator, LlvmTarget.Aarch64Android,
+        LlvmTarget.XtensaEsp32s3,
     ]
     let want_warn = "\"warn-stack-size\"=\"${MAX_STACK_FRAME_BYTES}\""
     assert want_warn == "\"warn-stack-size\"=\"16777216\""
     for tgt in all {
         let frag = unit_stack_probe_attrs(tgt)
         match tgt {
-            LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => assert frag == ""
+            LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.XtensaEsp32s3 => assert frag == ""
             LlvmTarget.X86_64Windows | LlvmTarget.Aarch64Windows => assert frag == " \"stack-probe-size\"=\"4096\" ${want_warn}"
             LlvmTarget.Aarch64MacOs | LlvmTarget.Aarch64Ios | LlvmTarget.Aarch64IosSimulator
             | LlvmTarget.Aarch64MacCatalyst | LlvmTarget.Aarch64Tvos | LlvmTarget.Aarch64TvosSimulator

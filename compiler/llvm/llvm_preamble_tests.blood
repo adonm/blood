@@ -911,6 +911,17 @@ test "target_c_symbol_alias rewrites stat family to INODE64 on x86_64 macOS only
     assert ir_arm.contains("@fstat()")
 }
 
+test "target_c_symbol_alias routes ESP-IDF calloc/realloc and stubs Linux-only syscalls" {
+    assert target_c_symbol_alias(LlvmTarget.XtensaEsp32s3, "calloc") == Option.Some("__blood_esp_calloc")
+    assert target_c_symbol_alias(LlvmTarget.XtensaEsp32s3, "realloc") == Option.Some("__blood_esp_realloc")
+    assert target_c_symbol_alias(LlvmTarget.XtensaEsp32s3, "malloc") is Option.None
+    assert target_c_symbol_alias(LlvmTarget.Wasm32Unknown, "calloc") is Option.None
+    assert target_c_symbol_alias(LlvmTarget.Wasm32Wasi, "realloc") is Option.None
+    assert target_lacks_c_symbol(LlvmTarget.XtensaEsp32s3, "epoll_create1")
+    assert target_lacks_c_symbol(LlvmTarget.XtensaEsp32s3, "kqueue")
+    assert !target_lacks_c_symbol(LlvmTarget.XtensaEsp32s3, "write")
+}
+
 test "target_c_symbol_alias rewrites __errno_location to __errno on Android without duplicating declarations" {
     assert target_c_symbol_alias(LlvmTarget.Aarch64Android, "__errno_location") == Option.Some("__errno")
     assert target_c_symbol_alias(LlvmTarget.Aarch64Linux, "__errno_location") is Option.None
@@ -1389,10 +1400,11 @@ test "64-bit Linux runtime and entry C declarations emit nonlazybind; other targ
         assert rows[1].text == "declare i64 @syscall(i64, ...) nounwind${nonlazy_attr}\n"
         if !target_is_windows(t) {
             let sj = target_setjmp_abi(t)
+            let pfx = if target_is_esp_idf(t) { "" } else { "_" }
             assert sj.setjmp_decl
-                == "declare i32 @_setjmp(ptr) returns_twice nounwind${nonlazy_attr}"
+                == "declare i32 @${pfx}setjmp(ptr) returns_twice nounwind${nonlazy_attr}"
             assert sj.longjmp_decl
-                == "declare void @_longjmp(ptr, i32) noreturn nounwind${nonlazy_attr}"
+                == "declare void @${pfx}longjmp(ptr, i32) noreturn nounwind${nonlazy_attr}"
         }
         for row in base_unit_c_decls_for(t) {
             let want_count: u64 = if !row.key.starts_with("@llvm.") && is_linux64 { 1 } else { 0 }

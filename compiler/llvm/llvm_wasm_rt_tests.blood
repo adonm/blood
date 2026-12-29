@@ -1744,6 +1744,11 @@ test "ESP-IDF runtime emits emulated thread-locals, per-task arena cleanup, and 
     assert ir.contains("@__blood_arena_key_ok = hidden global i8 0, align 1\n")
     assert ir.contains("declare i32 @pthread_key_create(ptr, ptr) nounwind\n")
     assert ir.contains("declare i32 @pthread_setspecific(i32, ptr) nounwind\n")
+    assert ir.contains("declare i32 @heap_caps_get_allocated_size(ptr) nounwind\n")
+    assert ir.contains("define hidden noalias ptr @__blood_esp_calloc(i32 %n, i32 %sz) #0 {\n")
+    assert ir.contains("define hidden noalias ptr @__blood_esp_realloc(ptr %p, i32 %sz) #0 {\n")
+    assert ir.contains("define weak hidden i128 @__multi3(i128 %a, i128 %b) #0 {\n")
+    assert ir.contains("define weak hidden i32 @__truncsfhf2(float %a) #0 {\n")
     assert ir.contains("define hidden void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\n")
     let dtor_start = ir.find("void @__blood_arena_thread_dtor(ptr %v)")?
     let dtor_end = ir.find_from("\n}\n", dtor_start)?

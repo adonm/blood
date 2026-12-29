@@ -4179,6 +4179,55 @@ test "Xtensa allows LLVM to decline forced inlining of wide swizzles" {
     assert !ir.contains(" alwaysinline ")
 }
 
+test "Xtensa scalarizes saturating SIMD ops and lowers bool-lane Eq without <W x i1>" {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: u8, 3: u32, 4: simd<u8, 16>, 5: bool, 6: [bool; 16], 7: [u8]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.U8),
+        ty_scalar(BirScalar.U32),
+        BirTypeNode.Simd { lane: BirScalar.U8, width: 16 },
+        BirTypeNode.Bool,
+        BirTypeNode.Array { elem: 5, len: 16 },
+        BirTypeNode.Slice { elem: 2 },
+    ]
+    let p_src = BirPlace { root: 0, projections: [] }
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, p_src),
+        ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+        ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 16 }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(3), ty: 4, kind: LaneOpKind.Load, args: [0, 1], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(4), ty: 4, kind: LaneOpKind.Load, args: [0, 2], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(5), ty: 4, kind: LaneOpKind.SatAdd, args: [3, 4], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(6), ty: 4, kind: LaneOpKind.SatSub, args: [5, 4], place: Option.None, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 7, ty: 4, op: BirBinOp.Eq, lhs: 3, rhs: 5 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 8, ty: 4, op: BirBinOp.Eq, lhs: 4, rhs: 6 }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 9, ty: 6, op: BirBinOp.Eq, lhs: 7, rhs: 8 }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(10), ty: 6, kind: LaneOpKind.Movemask, args: [9], place: Option.None, bounds: Bounds.Proved }),
+    ]
+    let f = ir_probe_fn(
+        0,
+        [BirParam { name: "src", slot: 0, ty: 7, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "src", ty: 7, kind: BirSlotKind.ParamValue }],
+        3, [7, 1, 1, 4, 4, 4, 4, 6, 6, 6, 3],
+        insts,
+        10,
+    )
+    m.refs = [tcallee(0x514Fu64)]
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = BirWire { target: "xtensa-esp-unknown-elf", entry_abi: EntryAbi.Library, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let u = ir_probe_unit(w, [])?
+    let ir = emit_fn_unit(u)?
+    assert ir.contains("declare i8 @llvm.uadd.sat.i8(i8, i8) nounwind readnone")
+    assert ir.contains("declare i8 @llvm.usub.sat.i8(i8, i8) nounwind readnone")
+    assert ir.contains("call i8 @llvm.uadd.sat.i8(i8 ")
+    assert ir.contains("call i8 @llvm.usub.sat.i8(i8 ")
+    assert !ir.contains("@llvm.uadd.sat.v16i8") && !ir.contains("@llvm.usub.sat.v16i8")
+    assert ir.contains("xor <16 x i8> ")
+    assert !ir.contains("<16 x i1>")
+}
+
 /// Reference scan for the nearest earlier definition of `reg` within `at`'s own block.
 priv fn lane_prior_def(f: BirFunction, at: Option<InstPosition>, reg: u32) -> Option<InstPosition> {
     let .Some(pos) = at else { return .None }

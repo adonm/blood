@@ -41,6 +41,7 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     push_freestanding_intrinsics(mut out, [])
     out.push("declare noalias ptr @memalign(i32, i32) nounwind\n")
     out.push("declare i32 @posix_memalign(ptr, i32, i32) nounwind\n")
+    out.push("declare i32 @heap_caps_get_allocated_size(ptr) nounwind\n")
     out.push("declare void @free(ptr) nounwind\n")
     out.push("declare void @abort() noreturn nounwind\n")
     out.push("declare void @_exit(i32) noreturn nounwind\n")
@@ -68,6 +69,71 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     ])
     push_ir_fn(mut out, "define ${link}void @blood_free(ptr %p, i32 %size) #0", [
         ("entry", ["tail call void @free(ptr %p)", "ret void"]),
+    ])
+    // 16-byte-aligned calloc/realloc helpers aliased by `target_c_symbol_alias`. ESP-IDF
+    // newlib's calloc/realloc only guarantee 4-byte alignment on 32-bit Xtensa.
+    push_ir_fn(mut out, "define ${link}noalias ptr @__blood_esp_calloc(i32 %n, i32 %sz) #0", [
+        ("entry", [
+            "%n_neg = icmp slt i32 %n, 0",
+            "%s_neg = icmp slt i32 %sz, 0",
+            "%neg = or i1 %n_neg, %s_neg",
+            "%n64 = zext i32 %n to i64",
+            "%s64 = zext i32 %sz to i64",
+            "%tot64 = mul nuw i64 %n64, %s64",
+            "%hi = icmp ugt i64 %tot64, 2147483647",
+            "%ovf = or i1 %neg, %hi",
+            "br i1 %ovf, label %fail, label %ok_sz",
+        ]),
+        ("ok_sz", [
+            "%tot = trunc i64 %tot64 to i32",
+            "%is_z = icmp eq i32 %tot, 0",
+            "%req = select i1 %is_z, i32 1, i32 %tot",
+            "%p = call noalias ptr @memalign(i32 16, i32 %req)",
+            "%null = icmp eq ptr %p, null",
+            "br i1 %null, label %fail, label %zero",
+        ]),
+        ("zero", [
+            "call void @llvm.memset.p0.i32(ptr nonnull align 16 %p, i8 0, i32 %req, i1 false)",
+            "ret ptr %p",
+        ]),
+        ("fail", ["ret ptr null"]),
+    ])
+    push_ir_fn(mut out, "define ${link}noalias ptr @__blood_esp_realloc(ptr %p, i32 %sz) #0", [
+        ("entry", [
+            "%bad_sz = icmp slt i32 %sz, 0",
+            "br i1 %bad_sz, label %fail, label %chk_null",
+        ]),
+        ("chk_null", [
+            "%is_null = icmp eq ptr %p, null",
+            "br i1 %is_null, label %alloc_only, label %chk_zero",
+        ]),
+        ("alloc_only", [
+            "%az = icmp eq i32 %sz, 0",
+            "%areq = select i1 %az, i32 1, i32 %sz",
+            "%ap = call noalias ptr @memalign(i32 16, i32 %areq)",
+            "ret ptr %ap",
+        ]),
+        ("chk_zero", [
+            "%sz_z = icmp eq i32 %sz, 0",
+            "br i1 %sz_z, label %free_only, label %grow",
+        ]),
+        ("free_only", [
+            "call void @free(ptr %p)",
+            "ret ptr null",
+        ]),
+        ("grow", [
+            "%np = call noalias ptr @memalign(i32 16, i32 %sz)",
+            "%np_null = icmp eq ptr %np, null",
+            "br i1 %np_null, label %fail, label %copy",
+        ]),
+        ("copy", [
+            "%old = call i32 @heap_caps_get_allocated_size(ptr %p)",
+            "%cp = call i32 @llvm.umin.i32(i32 %old, i32 %sz)",
+            "call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %np, ptr nonnull align 1 %p, i32 %cp, i1 false)",
+            "call void @free(ptr %p)",
+            "ret ptr %np",
+        ]),
+        ("fail", ["ret ptr null"]),
     ])
     push_ir_fn(mut out, "define ${link}ptr @__blood_last_trap_ptr() #0", [
         ("entry", ["ret ptr @__blood_last_trap"]),
@@ -129,8 +195,10 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
         ("done", ["ret void"]),
     ])
     out.push("define ${link}void @__blood_trap_guard_reset() noinline #0 {\nentry:\n  ret void\n}\n")
-    push_freestanding_multi3(mut out, link)
-    push_freestanding_f16_libcalls(mut out, link)
+    // Weak fallbacks so toolchains whose libgcc provides __multi3 / f16 helpers (e.g. GCC 15 on
+    // ESP-IDF v6.0+) win cleanly without duplicate-symbol collisions, while GCC 14 resolves here.
+    push_freestanding_multi3(mut out, "weak ${link}")
+    push_freestanding_f16_libcalls(mut out, "weak ${link}")
     push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: thread_exit_hook(rt.mode, target) }, target)
     out.push("\n")
     push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: rt.ignore_site, target })
