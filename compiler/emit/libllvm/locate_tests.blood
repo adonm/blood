@@ -56,3 +56,63 @@ test "libllvm_probe_file skips unreadable POSIX files and symlinks to them" {
         assert restored_link.size == 7
     }
 }
+
+priv fn locate_test_path_index(target: str) -> Option<u64> {
+    for i in 0..LIBLLVM_LINUX_PATHS.len() {
+        if LIBLLVM_LINUX_PATHS[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+test "LIBLLVM_LINUX_PATHS probes Debian, lib64, and /usr/lib paths newest to oldest without duplicates" {
+    for i in 0..LIBLLVM_LINUX_PATHS.len() {
+        for j in (i + 1)..LIBLLVM_LINUX_PATHS.len() {
+            assert LIBLLVM_LINUX_PATHS[i] != LIBLLVM_LINUX_PATHS[j]
+        }
+    }
+
+    let majors: Vec<str> = ["23", "22", "21", "20", "19", "18"]
+    let prev_max: u64 = 0
+    for idx in 0..majors.len() {
+        let m = majors[idx]
+        let .Some(deb_x86) = locate_test_path_index("/usr/lib/x86_64-linux-gnu/libLLVM.so.$m.1") else { assert false; return }
+        let .Some(deb_arm) = locate_test_path_index("/usr/lib/aarch64-linux-gnu/libLLVM.so.$m.1") else { assert false; return }
+        let .Some(deb_llvm) = locate_test_path_index("/usr/lib/llvm-$m/lib/libLLVM.so.$m.1") else { assert false; return }
+        let .Some(lib64_ver) = locate_test_path_index("/usr/lib64/libLLVM.so.$m.1") else { assert false; return }
+        let .Some(lib64_dash) = locate_test_path_index("/usr/lib64/libLLVM-$m.so") else { assert false; return }
+        let .Some(lib_ver) = locate_test_path_index("/usr/lib/libLLVM.so.$m.1") else { assert false; return }
+        let .Some(lib_dash) = locate_test_path_index("/usr/lib/libLLVM-$m.so") else { assert false; return }
+
+        assert deb_x86 < deb_arm
+        assert deb_arm < deb_llvm
+        assert deb_llvm < lib64_ver
+        assert lib64_ver < lib64_dash
+        assert lib64_dash < lib_ver
+        assert lib_ver < lib_dash
+        if idx > 0 {
+            assert prev_max < deb_x86
+        }
+        prev_max = lib_dash
+    }
+}
+
+test "libllvm_locate matches first readable LIBLLVM_LINUX_PATHS candidate when overrides are unset" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        if blood.drive_core.env_text("BLOOD_LIBLLVM") != "" || blood.drive_core.env_text("BLOOD_LLVM_DLL") != "" {
+            return
+        }
+        let expected: Option<str> = .None
+        for p in LIBLLVM_LINUX_PATHS {
+            if libllvm_probe_file(p) is .Some(_) {
+                expected = .Some(p.clone())
+                break
+            }
+        }
+        let got_path: Option<str> = match libllvm_locate() {
+            .Some(loc) => .Some(loc.path)
+            .None => .None
+        }
+        assert got_path == expected
+    }
+}
