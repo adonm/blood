@@ -206,7 +206,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     )
     let decl_attrs: str = if steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
-    let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
+    let head = IrFnDef { cold: f.cold, decl_attrs, target: c.target, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
     let strip_blame = e.md.mode is LocateMode.Strip
     let traps = trap_table()

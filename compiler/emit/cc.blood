@@ -89,15 +89,15 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
     out
 }
 
-priv fn cc_identity_flags_resolved_with(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, macos_deployment_target: str, clang_version: str) -> Vec<str> {
+priv fn cc_identity_flags_resolved_with(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, macos_deployment_target: str, xtensa_literals: bool) -> Vec<str> {
     let t = cc_target_normalized(target)
-    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto, cc_xtensa_text_section_literals_ok(clang_version))
+    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto, xtensa_literals)
     if t != "" { out.push(cc_compile_target_flag_with(t, macos_deployment_target)) }
     out
 }
 
 priv fn cc_identity_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    cc_identity_flags_resolved_with(purpose, target, resolved, lto, "", "")
+    cc_identity_flags_resolved_with(purpose, target, resolved, lto, "", false)
 }
 
 /// Purpose flags plus the target flag (Darwin's deployment pin on Apple targets, and
@@ -133,26 +133,35 @@ priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose,
 /// Apple SDK sysroot when the target needs one (so two Xcode selections never share an object
 /// key), and `-mtls-dialect=gnu2` for a Linux musl x86_64 `--cdylib` on Clang 19+.
 pub fn cc_target_flags_for_kind(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind) -> Vec<str> needs { std.os.Libc } {
-    let major = blood.drive_core.probe_clang_major(blood.drive_core.cc_program()) ?? 0u64
+    let cc_prog = blood.drive_core.cc_program()
+    let major = blood.drive_core.probe_clang_major(cc_prog) ?? 0u64
     let supported = cc_tls_gnu2_needed(kind, target) && major >= 19u64
-    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, supported, major >= 20u64)
+    let espidf = cc_target_resolved(target) is .Some(pt) && pt.is_espidf()
+    let xtensa_literals = espidf && cc_probe_xtensa_text_section_literals(cc_prog)
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, supported, xtensa_literals)
 }
 
-/// [[cc_target_flags_for_kind]] with an explicit Clang version string, so a caller holding a
-/// probed identity keys the same flags without another probe and tests pin Clang 18 vs 19.
-pub fn cc_target_flags_for_kind_with_version(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, clang_version: str) -> Vec<str> needs { std.os.Libc } {
-    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, cc_tls_gnu2_supported_version(clang_version), cc_xtensa_text_section_literals_ok(clang_version))
+/// [[cc_target_flags_for_kind]] with an explicit Clang version string and probed Xtensa literal
+/// capability, so a caller holding a probed identity keys the same flags without another probe
+/// and tests pin Clang 18 vs 19 and the capability independently.
+pub fn cc_target_flags_for_kind_with_version(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, clang_version: str, xtensa_literals: bool) -> Vec<str> needs { std.os.Libc } {
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, cc_tls_gnu2_supported_version(clang_version), xtensa_literals)
 }
 
 /// The `CcIdentity` for one `clang --version` + `clang -dumpmachine` probe. Pure so the Xcode and
 /// Command Line Tools outputs can be compared without spawning either compiler.
-priv fn cc_identity_probed(version_raw: str, target_raw: str, purpose: blood.drive_core.EmitPurpose, cpu_override: str, lto: blood.drive_core.LtoMode) -> CcIdentity {
+priv fn cc_identity_probed_with_literals(version_raw: str, target_raw: str, purpose: blood.drive_core.EmitPurpose, cpu_override: str, lto: blood.drive_core.LtoMode, xtensa_literals: bool) -> CcIdentity {
     let target = cc_target_normalized(target_raw)
     CcIdentity {
         version: cc_version_normalized(version_raw),
         target: target.clone(),
-        flags: cc_identity_flags_resolved_with(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, "", version_raw),
+        flags: cc_identity_flags_resolved_with(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, "", xtensa_literals),
+        xtensa_text_section_literals: xtensa_literals,
     }
+}
+
+priv fn cc_identity_probed(version_raw: str, target_raw: str, purpose: blood.drive_core.EmitPurpose, cpu_override: str, lto: blood.drive_core.LtoMode) -> CcIdentity {
+    cc_identity_probed_with_literals(version_raw, target_raw, purpose, cpu_override, lto, false)
 }
 
 /// One package's native link request: the `LinkInputs` its manifest declares, and the

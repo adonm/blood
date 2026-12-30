@@ -26,7 +26,7 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
         fail BodyGap { reason: "shared runtime is supplied by the host" }
     }
     let target = rt_input_target(rt)?
-    if !target_is_esp_idf(target) {
+    if !(rt_target_policy(target) is .EspIdf) {
         fail BodyGap { reason: "ESP-IDF runtime requires an ESP-IDF target, got ${rt.target}" }
     }
     let triple = target_profile(target).triple()

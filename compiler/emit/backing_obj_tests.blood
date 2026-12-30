@@ -436,7 +436,7 @@ test "emit_closed_shards stores backing hits under b<hex>.o only, invalidates wi
         defer { std.os.remove_all(dir) ?? () }
         let target = blood.drive_core.host_target_triple()
         let cc_path = blood.drive_core.cc_program()
-        let flags = cc_target_flags_for_kind_with_version(.Dev, target, "", .Off, .Off, .Executable, "")
+        let flags = cc_target_flags_for_kind_with_version(.Dev, target, "", .Off, .Off, .Executable, "", false)
         let cc_a = CcIdentity { version: "clang version 18\nblake3:1111", target: target.clone(), flags: flags.clone(), backend: CcBackend.Clang }
         let cc_b = CcIdentity { version: "clang version 23\nblake3:2222", target: target.clone(), flags: flags.clone(), backend: CcBackend.Clang }
         let em = bo_emitter(77u64, "")?

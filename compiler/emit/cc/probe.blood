@@ -100,6 +100,68 @@ priv fn emit_cc_stdout(cc_path: str, flag: str) -> str needs { std.os.Libc } fai
     stdout
 }
 
+/// Runs one stdin-fed capability probe and returns whether the compiler exited zero.
+priv fn cc_probe_xtensa_literals_run(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let source = "int h(int);\nint f(void) { return h(0x12345678) + 0x76543210; }\n"
+    let spawned: Result<std.sys.PipeChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_stdin(cmd)?)
+    } catch { std.sys.IoError { kind, path } => Result.Err(std.sys.io(kind, path)) };
+    match spawned {
+        Result.Err { .. } => false,
+        Result.Ok(child) => {
+            let wres: Result<(), std.sys.IoError> = try {
+                std.sys.PipeChild.write_all(mut child, std.bytes.of_str(source).view_of())?;
+                Result.Ok(())
+            } catch { std.sys.IoError { kind, path } => Result.Err(std.sys.io(kind, path)) };
+            match wres {
+                Result.Err { .. } => {
+                    std.sys.PipeChild.abort(move child);
+                    false
+                },
+                Result.Ok { .. } => {
+                    child.close_stdin()
+                    let res: Result<std.sys.Output, std.sys.IoError> = try {
+                        Result.Ok(std.sys.PipeChild.close(move child)?)
+                    } catch { std.sys.IoError { kind, path } => Result.Err(std.sys.io(kind, path)) };
+                    match res {
+                        Result.Ok(out) => out.status is std.sys.Exit.Code { code: 0u8 },
+                        Result.Err { .. } => false,
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Probes whether `cc_path` accepts `-mtext-section-literals` without the Clang 19 duplicate
+/// `.LCPI` label bug. Compiles a tiny Xtensa C translation unit to `/dev/null` through stdin, so
+/// the capability is measured from real codegen rather than inferred from a version string.
+pub fn cc_probe_xtensa_text_section_literals(cc_path: str) -> bool needs { std.os.Libc } {
+    if cc_path.is_empty() { return false }
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command(cc_path)
+        cmd.stdout = std.sys.Stream.Null
+        cmd.stderr = std.sys.Stream.Null
+        cmd.timeout_ns = blood.drive_core.CLANG_PROBE_TIMEOUT_NS
+        for arg in [
+            "--target=xtensa-esp-unknown-elf",
+            "-mcpu=esp32s3",
+            "-O3",
+            "-ffunction-sections",
+            "-mtext-section-literals",
+            "-c",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            "/dev/null",
+        ] {
+            std.sys.arg(mut cmd, arg)
+        }
+        cc_probe_xtensa_literals_run(cmd)
+    }
+}
+
 /// Whether `cpu_override` asks for the host's native CPU (`native`, `-march=native`, or
 /// `-mcpu=native`, ASCII case-insensitive).
 pub fn cc_is_native_cpu_override(cpu_override: str) -> bool {
