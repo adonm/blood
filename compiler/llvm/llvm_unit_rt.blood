@@ -360,6 +360,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     if target_is_freestanding(target) {
         return match target {
             LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
+            LlvmTarget.XtensaEsp32s3 => rt.emit_espidf_rt_ir()?
             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
         }
     }
@@ -439,7 +440,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_blame_runtime_for(mut out, link, target)
     push_check_text_writer(mut out, link)
     push_step_global(mut out, mode, target, link)
-    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
+    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site, target })
     let firewall = cdylib_firewall(mode, target)
     let exit_hook = thread_exit_hook(mode, target)
     let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }
@@ -747,13 +748,18 @@ pub fn track_tls(mut memo: EmitMemo, symbols: Vec<str>) {
 /// and no body is read back. `types` are the named types the writer's Blood types spell
 /// ([[glue_types_of]]), shared by every definition written for them. `comdat` is the target's
 /// (ELF) grouping.
-pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool }
+pub struct GlueOut { defs: Vec<IrGlueDef> = Vec.new(), head: Option<IrGlueHead> = Option.None, body: str = "", uses: Vec<str> = Vec.new(), types: Vec<str> = Vec.new(), comdat: bool, align_loops: bool = true }
 
-pub fn glue_out(target: LlvmTarget) -> GlueOut { GlueOut { comdat: target_profile(target).uses_comdat() } }
+pub fn glue_out(target: LlvmTarget) -> GlueOut {
+    let p = target_profile(target)
+    GlueOut { comdat: p.uses_comdat(), align_loops: !(p.os is TargetOsKind.EspIdf) }
+}
 
 pub fn glue_open(mut out: GlueOut, mut memo: EmitMemo, move head: IrGlueHead) {
     glue_close(mut out, mut memo)
-    out.head = Option.Some(head)
+    let placed = move head
+    if !out.align_loops { placed.looped = false }
+    out.head = Option.Some(placed)
 }
 
 /// The open definition's body names global `sym` (`@name`).

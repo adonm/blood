@@ -51,20 +51,19 @@ namespace compiler;
 /// still call `@__blood_trap_guard_reset()` but omit the `_setjmp` boundary. A freestanding/wasm
 /// library traps with `unreachable` and has no host process.
 pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
-    mode is RtMode.Library && !target_is_wasm(target)
+    mode is RtMode.Library && !target_is_wasm(target) && !target_is_freestanding(target)
 }
 
-/// Whether a target has a native thread-exit destructor hook that allocating code registers via
-/// `@__blood_arena_thread_attach`. `RtMode.Shared` calls the hook exported by its
-/// `RtMode.HostExport` host; Wasm has no host thread-exit destructor.
+/// Whether allocating code registers a target's thread-exit destructor via
+/// `@__blood_arena_thread_attach`. ESP-IDF uses a FreeRTOS task's pthread key. `RtMode.Shared`
+/// calls the hook exported by its `RtMode.HostExport` host.
 priv fn thread_exit_attach(target: LlvmTarget) -> bool {
-    !target_is_wasm(target)
+    target_is_esp_idf(target) || (!target_is_wasm(target) && !target_is_freestanding(target))
 }
 
-/// Native images that own a runtime unit emit the thread-exit hook so threads started outside
-/// Blood (a `--cdylib` host or C calling a `@c_fn` in a program) free their arena and flush their
-/// buffer cache on exit. `RtMode.Shared` borrows its host's runtime, and Wasm has no host
-/// thread-exit destructor.
+/// Images that own a runtime unit emit the thread-exit hook on targets that support attachment, so
+/// foreign threads or tasks can release their arena on exit. `RtMode.Shared` borrows its host's
+/// runtime.
 pub fn thread_exit_hook(mode: RtMode, target: LlvmTarget) -> bool {
     thread_exit_attach(target) && match mode {
         .Program | .Library | .HostExport | .Resident => true
@@ -577,6 +576,11 @@ pub fn push_trap_guard_reset_decl(mut traps: TrapSiteTable, mode: RtMode) {
     traps.sites.push(decl_row("@__blood_trap_guard_reset", "declare ${link}void @__blood_trap_guard_reset() nounwind"))
 }
 
+priv fn push_arena_scratch_reset_decl(mut traps: TrapSiteTable, mode: RtMode) {
+    let link = rt_visibility(mode)
+    traps.sites.push(decl_row("@__blood_arena_scratch_reset", "declare ${link}void @__blood_arena_scratch_reset() noinline nounwind"))
+}
+
 /// The declarations an embedded `@export` wrapper's unit needs, once each: the runtime entry points
 /// it calls, the thread-local jump slot it reads and the target's `setjmp` declaration (a unit may
 /// carry many wrappers, so they go through `Emit.traps`, which dedupes by symbol).
@@ -585,9 +589,8 @@ pub fn push_embed_wrapper_decls(mut e: Emit, mode: RtMode, target: LlvmTarget) {
         e.traps.sites.push(row)
     }
     e.traps.sites.push(rt_cell_row(mode, target, .Tls))
-    let link = rt_visibility(mode)
     push_trap_guard_reset_decl(mut e.traps, mode)
-    e.traps.sites.push(decl_row("@__blood_arena_scratch_reset", "declare ${link}void @__blood_arena_scratch_reset() noinline nounwind"))
+    push_arena_scratch_reset_decl(mut e.traps, mode)
     let sj = target_setjmp_abi(target)
     e.traps.sites.push(decl_row("@${sj.setjmp_sym}", sj.setjmp_decl))
     // MSVC's two-argument `_setjmp` takes the frame the jump buffer records, as `ffi/ccall.blood` passes it:

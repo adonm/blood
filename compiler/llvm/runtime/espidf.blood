@@ -1,0 +1,231 @@
+/// Native 32-bit ESP-IDF runtime emitter (`rt.ll`) for Xtensa ESP32-S3 (`xtensa-esp-unknown-elf`).
+///
+/// Reuses `freestanding.blood`'s 32-bit state cells, arena/cell drop stacks, and structured trap
+/// diagnostics while delegating heap allocation and libc primitives directly to ESP-IDF's native
+/// newlib + FreeRTOS `heap_caps` allocator (`malloc`/`memalign`/`free`/`memcpy`/`memset`/`abort`),
+/// avoiding symbol collisions and allowing allocations to span SRAM and PSRAM safely across cores.
+/// Runtime thread-locals compile with `-femulated-tls` into a heap block per task on first touch;
+/// the per-task arena is bound to a `pthread_key` whose destructor frees it by address on task
+/// exit (ESP-IDF may run that destructor on the idle or deleting task).
+namespace compiler;
+
+/// Native ESP-IDF runtime emission seam for `RtInput`.
+pub trait EspIdfRtEmit {
+    /// Emit the 32-bit ESP-IDF shared runtime IR (`rt.ll`) for `XtensaEsp32s3`.
+    fn emit_espidf_rt_ir(rt: Self) -> str fails { BodyGap }
+}
+
+impl EspIdfRtEmit for RtInput {
+    fn emit_espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+        espidf_rt_ir(rt)?
+    }
+}
+
+priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    if rt.mode is .Shared {
+        fail BodyGap { reason: "shared runtime is supplied by the host" }
+    }
+    let target = rt_input_target(rt)?
+    if !target_is_esp_idf(target) {
+        fail BodyGap { reason: "ESP-IDF runtime requires an ESP-IDF target, got ${rt.target}" }
+    }
+    let triple = target_profile(target).triple()
+    let link = rt_visibility(rt.mode)
+    // The per-export trap firewall is not armed on ESP-IDF. All task state is in emulated TLS.
+    let frame: FreestandingExportFrame = FreestandingExportFrame.Omitted
+    let out = str_cap_seed(48000u64, "source_filename = \"blood\"\n; Native ESP-IDF ${triple} runtime\n")
+    push_target_header(mut out, target, triple)
+    out.push("\n")
+
+    // Core LLVM intrinsics and native ESP-IDF newlib declarations.
+    push_freestanding_intrinsics(mut out, [])
+    out.push("declare noalias ptr @memalign(i32, i32) nounwind\n")
+    out.push("declare i32 @posix_memalign(ptr, i32, i32) nounwind\n")
+    out.push("declare i32 @heap_caps_get_allocated_size(ptr) nounwind\n")
+    out.push("declare void @free(ptr) nounwind\n")
+    out.push("declare void @abort() noreturn nounwind\n")
+    out.push("declare void @_exit(i32) noreturn nounwind\n")
+    out.push("declare i32 @strlen(ptr nocapture readonly) readonly nounwind\n")
+    out.push("declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) readonly nounwind\n")
+    out.push("declare i32 @strcmp(ptr nocapture readonly, ptr nocapture readonly) readonly nounwind\n")
+    out.push("declare ptr @memchr(ptr readonly, i32, i32) readonly nounwind\n")
+    out.push("declare ptr @__errno() nounwind\n")
+    out.push("\n")
+
+    push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, FreestandingHostExports.Omitted)
+    write_embed_globals(mut out, link, target)
+
+    // ESP-IDF's native allocator is shared across cores. Use memalign to keep Blood heap blocks
+    // at least 16-byte aligned, including allocations of zero bytes.
+    push_ir_fn(mut out, "define ${link}ptr @blood_alloc(i32 %size, i32 %align) #0", [
+        ("entry", [
+            "%sz_z = icmp eq i32 %size, 0",
+            "%sz = select i1 %sz_z, i32 1, i32 %size",
+            "%small = icmp ult i32 %align, 16",
+            "%eff = select i1 %small, i32 16, i32 %align",
+            "%pa = tail call noalias ptr @memalign(i32 %eff, i32 %sz)",
+            "ret ptr %pa",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @blood_free(ptr %p, i32 %size) #0", [
+        ("entry", ["tail call void @free(ptr %p)", "ret void"]),
+    ])
+    // 16-byte-aligned calloc/realloc helpers aliased by `target_c_symbol_alias`. ESP-IDF
+    // newlib's calloc/realloc only guarantee 4-byte alignment on 32-bit Xtensa.
+    push_ir_fn(mut out, "define ${link}noalias ptr @__blood_esp_calloc(i32 %n, i32 %sz) #0", [
+        ("entry", [
+            "%n_neg = icmp slt i32 %n, 0",
+            "%s_neg = icmp slt i32 %sz, 0",
+            "%neg = or i1 %n_neg, %s_neg",
+            "%n64 = zext i32 %n to i64",
+            "%s64 = zext i32 %sz to i64",
+            "%tot64 = mul nuw i64 %n64, %s64",
+            "%hi = icmp ugt i64 %tot64, 2147483647",
+            "%ovf = or i1 %neg, %hi",
+            "br i1 %ovf, label %fail, label %ok_sz",
+        ]),
+        ("ok_sz", [
+            "%tot = trunc i64 %tot64 to i32",
+            "%is_z = icmp eq i32 %tot, 0",
+            "%req = select i1 %is_z, i32 1, i32 %tot",
+            "%p = call noalias ptr @memalign(i32 16, i32 %req)",
+            "%null = icmp eq ptr %p, null",
+            "br i1 %null, label %fail, label %zero",
+        ]),
+        ("zero", [
+            "call void @llvm.memset.p0.i32(ptr nonnull align 16 %p, i8 0, i32 %req, i1 false)",
+            "ret ptr %p",
+        ]),
+        ("fail", ["ret ptr null"]),
+    ])
+    push_ir_fn(mut out, "define ${link}noalias ptr @__blood_esp_realloc(ptr %p, i32 %sz) #0", [
+        ("entry", [
+            "%bad_sz = icmp slt i32 %sz, 0",
+            "br i1 %bad_sz, label %fail, label %chk_null",
+        ]),
+        ("chk_null", [
+            "%is_null = icmp eq ptr %p, null",
+            "br i1 %is_null, label %alloc_only, label %chk_zero",
+        ]),
+        ("alloc_only", [
+            "%az = icmp eq i32 %sz, 0",
+            "%areq = select i1 %az, i32 1, i32 %sz",
+            "%ap = call noalias ptr @memalign(i32 16, i32 %areq)",
+            "ret ptr %ap",
+        ]),
+        ("chk_zero", [
+            "%sz_z = icmp eq i32 %sz, 0",
+            "br i1 %sz_z, label %free_only, label %grow",
+        ]),
+        ("free_only", [
+            "call void @free(ptr %p)",
+            "ret ptr null",
+        ]),
+        ("grow", [
+            "%np = call noalias ptr @memalign(i32 16, i32 %sz)",
+            "%np_null = icmp eq ptr %np, null",
+            "br i1 %np_null, label %fail, label %copy",
+        ]),
+        ("copy", [
+            "%old = call i32 @heap_caps_get_allocated_size(ptr %p)",
+            "%cp = call i32 @llvm.umin.i32(i32 %old, i32 %sz)",
+            "call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %np, ptr nonnull align 1 %p, i32 %cp, i1 false)",
+            "call void @free(ptr %p)",
+            "ret ptr %np",
+        ]),
+        ("fail", ["ret ptr null"]),
+    ])
+    push_ir_fn(mut out, "define ${link}ptr @__blood_last_trap_ptr() #0", [
+        ("entry", ["ret ptr @__blood_last_trap"]),
+    ])
+    out.push("define ${link}void @__blood_rt_write_err(ptr %buf, i64 %len) cold noinline #0 {\nentry:\n  ret void\n}\n")
+    out.push("define ${link}void @__blood_rt_write_err_escaped(ptr %p, i64 %len, ptr %alphabet) cold noinline #0 {\nentry:\n  ret void\n}\n")
+    // The pthread key's value is this task's arena block address, or null. ESP-IDF runs the key
+    // destructor on whichever task cleans up a deleted `xTaskCreate` task (the idle task or the
+    // deleting task), whose thread-locals are someone else's; the destructor therefore frees the
+    // block and its tail lists from `%v` alone, never through a thread-local.
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0", [
+        ("entry", ["%vnull = icmp eq ptr %v, null", "br i1 %vnull, label %done, label %check_cap"]),
+        ("check_cap", ["%cap64 = load i64, ptr @__blood_arena_cap, align 8", "%small = icmp ult i64 %cap64, ${std.rt.ARENA_TAIL_BYTES}", "br i1 %small, label %block, label %tagged"]),
+        ("tagged", [
+            "%cap = trunc i64 %cap64 to i32",
+            "%end = getelementptr inbounds i8, ptr %v, i32 %cap",
+            "%tag_p = getelementptr inbounds i8, ptr %end, i32 -16",
+            "%tag = load i64, ptr %tag_p, align 8",
+            "%v32 = ptrtoint ptr %v to i32",
+            "%v64 = zext i32 %v32 to i64",
+            "%want = xor i64 %v64, ${std.rt.ARENA_TAIL_TAG}",
+            "%is_tagged = icmp eq i64 %tag, %want",
+            "br i1 %is_tagged, label %lists, label %block",
+        ]),
+        ("lists", [
+            "%chain_p = getelementptr inbounds i8, ptr %end, i32 -8",
+            "%chain = load i64, ptr %chain_p, align 8",
+            "%spare_p = getelementptr inbounds i8, ptr %end, i32 -24",
+            "%spares = load i64, ptr %spare_p, align 8",
+            "br label %next",
+        ]),
+        ("next", [
+            "%cur = phi i64 [ %chain, %lists ], [ %prev, %segment ], [ %spares, %swap ]",
+            "%left = phi i64 [ %spares, %lists ], [ %left, %segment ], [ 0, %swap ]",
+            "%some = icmp ne i64 %cur, 0",
+            "br i1 %some, label %segment, label %swap_or_end",
+        ]),
+        ("segment", [
+            "%cur32 = trunc i64 %cur to i32",
+            "%seg = inttoptr i32 %cur32 to ptr",
+            "%prev_p = getelementptr inbounds i8, ptr %seg, i32 ${std.rt.SLAB_OFF_PREV}",
+            "%prev = load i64, ptr %prev_p, align 8",
+            "call void @free(ptr %seg)",
+            "br label %next",
+        ]),
+        ("swap_or_end", ["%more = icmp ne i64 %left, 0", "br i1 %more, label %swap, label %block"]),
+        ("swap", ["br label %next"]),
+        ("block", ["call void @free(ptr %v)", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__blood_arena_thread_attach() noinline #0", [
+        ("entry", ["br label %retry"]),
+        ("retry", ["%st = load atomic i8, ptr @__blood_arena_key_ok acquire, align 1", "%ready = icmp eq i8 %st, 2", "br i1 %ready, label %bind, label %claim"]),
+        ("claim", ["%kx = cmpxchg ptr @__blood_arena_key_ok, i8 0, i8 1 acq_rel acquire", "%won = extractvalue { i8, i1 } %kx, 1", "br i1 %won, label %create, label %retry"]),
+        ("create", ["%rc = call i32 @pthread_key_create(ptr @__blood_arena_key, ptr @__blood_arena_thread_dtor)", "%ok = icmp eq i32 %rc, 0", "br i1 %ok, label %created, label %fail"]),
+        ("created", ["store atomic i8 2, ptr @__blood_arena_key_ok release, align 1", "br label %bind"]),
+        ("fail", ["store atomic i8 0, ptr @__blood_arena_key_ok release, align 1", "br label %done"]),
+        ("bind", ["%key = load i32, ptr @__blood_arena_key, align 4", "%bp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)", "%base = load ptr, ptr %bp, align 4", "%sr = call i32 @pthread_setspecific(i32 %key, ptr %base)", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+    out.push("define ${link}void @__blood_trap_guard_reset() noinline #0 {\nentry:\n  ret void\n}\n")
+    // Weak fallbacks so toolchains whose libgcc provides __multi3 / f16 helpers (e.g. GCC 15 on
+    // ESP-IDF v6.0+) win cleanly without duplicate-symbol collisions, while GCC 14 resolves here.
+    push_freestanding_multi3(mut out, "weak ${link}")
+    push_freestanding_f16_libcalls(mut out, "weak ${link}")
+    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: thread_exit_hook(rt.mode, target) }, target)
+    out.push("\n")
+    push_freestanding_traps_and_fail(mut out, target, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: rt.ignore_site, target })
+    let arena_release = emit_rt_arena_release_decl(mut out, rt)
+    let scratch_rel = match arena_release {
+        Option.Some { value: rel } => "  %r = call fastcc i8 ${rel.raw}()\n"
+        Option.None => ""
+    }
+    let flush_sym: Option<UnitSym> = match rt.buf_flush_sym {
+        Option.Some { value: bf } => {
+            ensure_rt_decl(mut out, bf.raw, "declare hidden fastcc i8 ${bf.raw}() #0")
+            Option.Some { value: bf.clone() }
+        }
+        Option.None => Option.None,
+    }
+    out.push("define ${link}void @__blood_arena_scratch_reset() noinline #0 {\nentry:\n  %base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base = load ptr, ptr %base_p, align 4\n  %none = icmp eq ptr %base, null\n  br i1 %none, label %done, label %live\nlive:\n${scratch_rel}  store i64 0, ptr %wm_p, align 8\n  br label %done\ndone:\n  ret void\n}\n\n")
+    push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release, flush_sym)
+    // The C hooks the generated header declares, defined once here so ESP-IDF firmware can call
+    // them like any native Blood static library.
+    out.push("@.blood_empty_msg = private constant [1 x i8] zeroinitializer, align 1\n")
+    out.push("define i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
+    out.push("define void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  call void @__blood_arena_thread_attach()\n  ret void\n}\n\n")
+    out.push("define i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n\n")
+    out.push("define ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  ret ptr @.blood_empty_msg\n}\n\n")
+    out.push("define i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n\n")
+    push_freestanding_unwind_and_jobs(mut out, link)
+    let suffix = target_cpu_attr_suffix(rt.target_attrs)
+    out.push("\nattributes #0 = { nounwind \"no-builtins\" \"frame-pointer\"=\"none\" \"no-realign-stack\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"unsafe-fp-math\"=\"false\"${suffix} }\nattributes #1 = { cold noreturn nounwind \"no-builtins\" \"no-realign-stack\" }\n")
+    out
+}

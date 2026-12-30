@@ -36,13 +36,22 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
 
 /// Rewrites a libc symbol name to its target equivalent when two targets share an `os_tag`:
 /// Android shares `os_tag == 0` with Linux while Bionic exports `__errno` instead of glibc's
-/// `__errno_location`, and x86_64 macOS shares `os_tag == 1` with arm64 macOS while libSystem
+/// `__errno_location`; x86_64 macOS shares `os_tag == 1` with arm64 macOS while libSystem
 /// requires the `$INODE64` suffix on `stat`, `lstat`, `fstat`, and `fstatat` for the 144-byte
-/// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names). Returns `None`
-/// when no rewrite applies (zero allocation on the hot path). // kaizen:allow-compat
+/// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names); and ESP-IDF shares
+/// `os_tag == 3` with Wasm while newlib's `calloc`/`realloc` only guarantee 4-byte alignment,
+/// so both route to 16-byte-aligned runtime helpers. Returns `None` when no rewrite applies
+/// (zero allocation on the hot path). // kaizen:allow-compat
 pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
         return Option.Some("__errno")
+    }
+    if t is LlvmTarget.XtensaEsp32s3 {
+        return match symbol {
+            "calloc" => .Some("__blood_esp_calloc")
+            "realloc" => .Some("__blood_esp_realloc")
+            _ => .None
+        }
     }
     if t is .X86_64MacOs {
         return match symbol {
@@ -63,7 +72,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
 pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
     if target_is_darwin(t) {
         is_linux_only(symbol)
-    } else if target_is_windows(t) || target_is_wasm(t) {
+    } else if target_is_windows(t) || target_is_wasm(t) || target_is_esp_idf(t) {
         is_darwin_only(symbol) || is_linux_only(symbol)
     } else {
         is_darwin_only(symbol)
@@ -94,9 +103,10 @@ pub fn is_linux_only(symbol: str) -> bool {
 
 /// Target-aware C ABI integer extension attribute for an outgoing scalar `s` (arguments passed to
 /// foreign code and returns from `@export`/`@c_fn` or callbacks), projected from `TARGET_PROFILES`:
-/// Darwin, x86-64 System V (`X86_64Linux`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) keep
+/// Darwin, x86-64 System V, WebAssembly, and Xtensa keep
 /// `llvm_scalar_row(s).c_ext` (`signext`/`zeroext`); standard AAPCS64 (`Aarch64Linux`,
 /// `Aarch64Android`, `Aarch64Windows`) and Win64 (`X86_64Windows`) emit none.
+/// Returns use [[c_ret_extension_for]] to account for Xtensa's signed byte exception.
 pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
     match target_profile(t).c_narrow_int_ext {
         CNarrowIntExt.SignZeroExt => llvm_scalar_row(s).c_ext,
@@ -105,11 +115,24 @@ pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
 }
 
 /// Target-aware C ABI integer extension attribute for an incoming scalar `s` (`@export`/`@c_fn`
-/// parameters, callback parameters, and `extern`/indirect call returns). WebAssembly hosts pass and
-/// return full `i32` values without enforcing C extension, so incoming values stay bare and LLVM
-/// narrows them to `s`'s width; other targets match [[c_extension_for]].
+/// parameters and callback parameters). WebAssembly hosts pass full `i32` values without enforcing
+/// C extension, so LLVM narrows the bare parameters to `s`'s width. Other targets use
+/// [[c_extension_for]].
 priv fn c_incoming_extension_for(t: LlvmTarget, s: BirScalar) -> str {
     if target_is_wasm(t) { "" } else { c_extension_for(t, s) }
+}
+
+/// Extension for a C return. Xtensa GCC does not guarantee sign extension of `int8_t`
+/// results, so callers must narrow and re-extend the value themselves.
+priv fn c_ret_extension_for(t: LlvmTarget, s: BirScalar) -> str {
+    if s == BirScalar.I8 && target_profile(t).arch is .Xtensa { return "" }
+    c_extension_for(t, s)
+}
+
+/// Extension of an imported C return. WebAssembly hosts may return a full `i32` without
+/// enforcing C extension, so leave it bare on Wasm and let LLVM narrow it to the result type.
+priv fn c_incoming_ret_extension_for(t: LlvmTarget, s: BirScalar) -> str {
+    if target_is_wasm(t) { "" } else { c_ret_extension_for(t, s) }
 }
 
 /// Target-aware C ABI extension attribute for an outgoing `_Bool` (`i1`), projected from
@@ -190,13 +213,13 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
     let ret: str = match sig.ret {
         CRet.Void => "void"
         CRet.Int { scalar } | CRet.Float { scalar } => {
-            let ext: str = c_incoming_extension_for(t, scalar)
+            let ext: str = c_incoming_ret_extension_for(t, scalar)
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.Handle { nullable: _ } | CRet.NullableCStr => "ptr"
         CRet.TargetInt { kind, signed } => {
             let scalar = c_target_int_scalar(t, kind, signed)
-            let ext: str = c_incoming_extension_for(t, scalar)
+            let ext: str = c_incoming_ret_extension_for(t, scalar)
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.StructVal { def } => {

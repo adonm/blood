@@ -54,6 +54,8 @@ pub const WASM32_UNKNOWN: Target = Target { spec: compiler.TargetSpec.wasm32(.Fr
 pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP1) }
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { spec: .Android }
+/// Espressif ESP32-S3 (Xtensa LX7, ESP-IDF 5.x static archive).
+pub const XTENSA_ESP32S3: Target = Target { spec: .EspIdf }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
@@ -158,7 +160,13 @@ pub fn Target.is_android(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Android
 }
 
-/// The target `text` names: one of the eighteen short names (`macos-arm64`, `wasm32-wasi`,
+/// Whether `t` targets ESP-IDF on ESP32-S3.
+@budget(max_heap_allocs: 0)
+pub fn Target.is_espidf(t: Target) -> bool {
+    compiler.target_is_esp_idf(t.llvm_target())
+}
+
+/// The target `text` names: a short name (`macos-arm64`, `wasm32-wasi`, `xtensa-esp32s3`,
 /// `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-sim-arm64`, `watchos-arm64`, ...),
 /// one of the three bare WebAssembly spellings (`wasm32`, `wasi`, `wasip1`), or an LLVM triple
 /// (`aarch64-apple-darwin`, `arm64-apple-tvos17.4`, `arm64-apple-ios17.4-macabi`,

@@ -41,7 +41,7 @@ priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
         if ov == "" { return spec.default_cpu_flag() }
         return match spec.arch() {
             .X86_64 => .Some("-march=$ov"),
-            .Aarch64 => .Some("-mcpu=$ov"),
+            .Aarch64 | .Xtensa => .Some("-mcpu=$ov"),
             .Wasm32 => .Some("-m$ov"),
         }
     }
@@ -136,6 +136,9 @@ priv fn cc_identity_for_target(cc: CcIdentity, target: blood.drive_core.Target) 
     for f in target_forward_flags(target.profile()) {
         if !native_flags_has_option(flags, f) { flags.push(f.clone()) }
     }
+    if target.is_espidf() && cc_xtensa_text_section_literals_ok(cc.version) && !flags.contains("-mtext-section-literals") {
+        flags.push("-mtext-section-literals")
+    }
     CcIdentity { version: cc.version.clone(), target: target.triple(), flags, backend: cc.backend, trust: cc.trust }
 }
 
@@ -149,7 +152,7 @@ priv fn cc_flag_is_target_bound(f: str) -> bool {
         || f == "-arch" || f == "-target-arch-variant"
         || f == "-darwin-target-variant" || f == "-darwin-target-variant-triple"
         || f.starts_with("-Xarch_")
-        || f == "-fPIC"
+        || f == "-fPIC" || f == "-femulated-tls" || f == "-mtext-section-literals"
 }
 
 /// The flags `p`'s OS and object format require of every `.ll` and C compile, in argv order:
@@ -192,7 +195,7 @@ priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>)
                     out.push(if is_gen { "-march=x86-64" } else { "-march=$cpu" })
                 }
                 .Aarch64 => out.push(if is_none { "-mcpu=generic" } else { "-mcpu=$cpu" }),
-                .Wasm32 => return,
+                .Wasm32 | .Xtensa => return,
             }
             for feat: str in spec.features {
                 out.push("-Xclang")
@@ -204,22 +207,37 @@ priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>)
     }
 }
 
+/// Whether `version` is a Clang new enough to accept `-mtext-section-literals`; esp-clang 19.1.2
+/// rejects the flag with duplicate `.LCPI` labels, while esp-clang 20.1.1+ and newer upstream
+/// Clang accept it.
+/// With the integrated assembler Xtensa literal pools already land in `.literal.*` beside
+/// `.text.*`; the flag keeps the external assembler's pools in `.text.<fn>` too so `l32r` stays
+/// inside its 256 KiB negative range when ESP-IDF maps `.rodata.*` separately from flash text.
+priv fn cc_xtensa_text_section_literals_ok(version: str) -> bool {
+    (blood.drive_core.clang_version_major(version) ?? 0u64) >= 20u64
+}
+
 /// `purpose`'s flags for `target`: `Release` asks clang for `-flto=thin` or `-flto=full` when
 /// `lto` says this compile links through a bitcode-reading linker (including WebAssembly, whose
 /// `wasm-ld` reads both), while honoring explicit `LtoMode.Off` so portable `--emit-ir` exports
 /// stay free of `-flto`. `Dev`/`Test` never pass it, so the 29 ms inner loop
 /// keeps native `-O0` objects a plain `ld`/debugger can read.
 priv fn emit_cc_flags_for_cpu(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    emit_cc_flags_for_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
+    emit_cc_flags_for_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, false)
 }
 
-priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
+priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, xtensa_literals: bool) -> Vec<str> {
     let wasm = match cc_parsed_target(target) {
         Option.Some { value: pt } => pt.is_wasm()
         Option.None => false
     }
-    let apple = match cc_target_resolved(target) {
+    let target_info = cc_target_resolved(target)
+    let apple = match target_info {
         Option.Some { value: pt } => blood.drive_core.link_apple_os(pt) is Option.Some
+        Option.None => false
+    }
+    let espidf = match target_info {
+        Option.Some { value: pt } => pt.is_espidf()
         Option.None => false
     }
     let out: Vec<str> = match purpose {
@@ -230,7 +248,7 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         }
         .Release => {
             let v: Vec<str> = ["-O3"]
-            if blood.drive_core.lto_clang_flag(lto) is .Some(flag) { v.push(flag) }
+            if !espidf && blood.drive_core.lto_clang_flag(lto) is .Some(flag) { v.push(flag) }
             emit_cc_cpu_flags(target, resolved, mut v)
             v
         }
@@ -240,10 +258,27 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
             if !out.contains(wf) { out.push(wf.clone()) }
         }
     }
+    if espidf {
+        out.push("-fno-vectorize")
+        out.push("-fno-slp-vectorize")
+        out.push("-fomit-frame-pointer")
+        // Our scalar SIMD lowering keeps vector comparisons as `<N x i8>`, but -O3 can still
+        // rebuild a small `<N x i1>` from scalar lane selects; esp-clang 19.1.2's Xtensa backend
+        // cannot select their boolean registers, so keep them off with `-bool`.
+        out.push("-Xclang")
+        out.push("-target-feature")
+        out.push("-Xclang")
+        out.push("-bool")
+        if xtensa_literals {
+            // ESP-IDF v6 maps .rodata.*.literal into DROM; keep Xtensa literals in the function's
+            // text section so l32r's 256 KiB negative reach holds for larger Blood archives.
+            out.push("-mtext-section-literals")
+        }
+    }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
-        // and warns on its align-1 atoms; omit -faddrsig on Mach-O targets alongside wasm.
-        if (wasm || apple) && f == "-faddrsig" { continue }
+        // and warns on its align-1 atoms; skip it on Mach-O, WebAssembly and ESP-IDF.
+        if (wasm || apple || espidf) && f == "-faddrsig" { continue }
         out.push(f.clone())
     }
     out
@@ -262,6 +297,7 @@ priv fn cc_cpu_override() -> str {
 pub fn cc_lto_mode_for(cc_path: str, target: str, requested: blood.drive_core.LtoMode, elf_lld: blood.drive_core.LinkLld) -> blood.drive_core.LtoMode {
     if requested is blood.drive_core.LtoMode.Off || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.LtoMode.Off }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt.is_espidf() { return blood.drive_core.LtoMode.Off }
     match pt.obj_format() {
         .Wasm | .MachO | .Coff => requested
         .Elf => if elf_lld is .Absent { .Off } else { requested }
@@ -280,6 +316,7 @@ pub fn cc_lto_policy_for(cc_path: str, target: str, purpose: blood.drive_core.Em
 /// are honored.
 pub fn cc_lto_policy_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, override_lto: Option<blood.drive_core.LtoMode>) -> blood.drive_core.LtoMode needs { std.os.Libc } {
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt.is_espidf() { return .Off }
     if pt.is_wasm() && purpose is blood.drive_core.EmitPurpose.Release && override_lto is Option.None && blood.drive_core.link_cc_is_clang(cc_path) {
         return blood.drive_core.LtoMode.Thin
     }
@@ -295,6 +332,7 @@ pub fn cc_lto_policy_with(cc_path: str, target: str, purpose: blood.drive_core.E
 /// on whether an Android host clang has an `ld.lld` and may emit LTO.
 pub fn cc_lto_policy_with_raw(raw_cc: str, resolved_cc: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, override_lto: Option<blood.drive_core.LtoMode>) -> blood.drive_core.LtoMode needs { std.os.Libc } {
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
+    if pt.is_espidf() { return .Off }
     if raw_cc == resolved_cc || !pt.is_elf() {
         return cc_lto_policy_with(resolved_cc, target, purpose, kind, override_lto)
     }

@@ -86,6 +86,7 @@ priv fn emit_stage_jobs(
     stage_root: Option<str> = .None,
 ) -> CcStage needs { std.os.Libc } fails { EmitFault } {
     let n: u64 = plan.units.len()
+    let is_xtensa = write_ll && cc_parsed_target(plan.target) is .Some(target) && target.is_espidf()
     let st = CcStage { jobs: [], staged: [], seen: Set.with_capacity<blood.Hash>(n), reused: 0 }
     let dir_ready: bool = false
     let unverified = cfg.cc.trust is .Unverified
@@ -199,7 +200,11 @@ priv fn emit_stage_jobs(
             let path = "$stage_dir/${u.bytes_hex}.ll"
             try {
                 if libllvm_level_is_size(stage_level) {
-                    let patched = emit_ir_with_size_attr(u.ir, stage_level)
+                    let sized = emit_ir_with_size_attr(u.ir, stage_level)
+                    let patched = if is_xtensa { emit_ir_xtensa_stack(sized) } else { move sized }
+                    emit_write_exclusive(path, patched)?
+                } else if is_xtensa {
+                    let patched = emit_ir_xtensa_stack(u.ir)
                     emit_write_exclusive(path, patched)?
                 } else {
                     emit_write_exclusive(path, u.ir)?

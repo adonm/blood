@@ -866,7 +866,7 @@ priv fn tramp_lower_ret(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, re
         }
         _ => fail BodyGap { reason: unsupported.clone() }
     }
-    let ext: str = match ret { CRet.Int { scalar } => c_extension_for(target, scalar), _ => "" }
+    let ext: str = match ret { CRet.Int { scalar } => c_ret_extension_for(target, scalar), _ => "" }
     if ext.len() > 0 { ext.push(" ") }
     (rt, ext)
 }

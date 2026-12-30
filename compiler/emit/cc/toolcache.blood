@@ -1050,6 +1050,6 @@ priv fn probe_cc_cached(store_dir: str, cc_path: str, purpose: blood.drive_core.
     let (path, version, target, trust) = probe_cc_meta_with(store_dir, cc_path, true, .FromProbedTarget)?
     let resolved = cc_cpu_override_for(path, target)
     let lto = cc_lto_policy_with_raw(cc_path, path, target, purpose, .Executable, .None)
-    let flags = cc_identity_flags_resolved_with(purpose, target, resolved, lto, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))
+    let flags = cc_identity_flags_resolved_with(purpose, target, resolved, lto, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV), version)
     CcIdentity { version, target, flags, trust }
 }

@@ -737,6 +737,33 @@ test "emit_fn_unit_tracked emits external ccc wrapper, TLS arena state, and dupl
     assert try { let _ = check_unit_input(bad_move)?; false } catch { BodyGap { .. } => true, Malformed { .. } => false }
 }
 
+test "ESP-IDF @export keeps its task arena across calls for the thread-exit hook" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xA31)]
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
+    m.names = [BirName { def: 0, name: "demo.esp_arena_probe" }]
+    let f = test_exp_fn(0, 1, 1, 1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 }, "blood_esp_arena_probe")
+    f.uses_arena = true
+    m.functions = [BirFunctionEntry { def: 0, function: f }]
+    let w = BirWire { target: "xtensa-esp-unknown-elf", entry_abi: EntryAbi.Library, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let u = fixture_unit_input(w, 0, StepCount.Off, false)?
+    u.rt_mode = RtMode.Library
+    u.rt_decls = runtime_decls_for_target(RtMode.Library, LlvmTarget.XtensaEsp32s3)
+    let ir = emit_fn_unit_tracked(u)?.ir.clone()
+    assert ir.contains("declare hidden void @__blood_arena_scratch_reset() noinline nounwind")
+    assert ir.contains("release:\n  call void @__blood_arena_scratch_reset()\n  br label %done")
+    assert ir.contains("arena_fast:\n  store i64 %wm_in, ptr %wm_ptr, align 8\n  br label %arena_release_chk")
+    assert ir.contains("arena_restore:\n  call void @__blood_arena_restore(i64 %wm_in)\n  br label %arena_release_chk")
+    assert ir.contains("arena_release_chk:\n  br i1 %arena_owned, label %release, label %done")
+    assert !ir.contains("call void @__blood_arena_foreign_exit()") && !ir.contains("do_free:")
+
+    u.rt_mode = RtMode.Program
+    u.rt_decls = runtime_decls_for_target(RtMode.Program, LlvmTarget.XtensaEsp32s3)
+    let program_ir = emit_fn_unit_tracked(u)?.ir.clone()
+    assert program_ir.contains("do_free:\n  call void @__blood_arena_foreign_exit()")
+    assert !program_ir.contains("@__blood_arena_scratch_reset")
+}
+
 test "clang-23 parses lazy @export arena teardown and runs pure, non-arena, arena-adopting, reentrant, and unwind paths on foreign pthreads" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
@@ -1069,7 +1096,7 @@ priv fn store_buf_ext_unit(
 /// arena-only when `thread_exit_hook` holds and `RtInput.buf_flush_sym` is present; direct non-zero
 /// `RtStoreU64` writes to `TLS_BUF_EXT`, `TLS_FLAGS`, `TLS_BUF_HEAD_0`, or `TLS_BUF_HEAD_1` via
 /// `RtCellAddr(Tls)` (including `Copy` aliases) emit the guarded `@__blood_arena_thread_attach()`
-/// call on every non-Wasm target (including `RtMode.Shared`).
+/// call on hosted native targets (including `RtMode.Shared`).
 test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena teardown and buffer-cache TLS stores attach once when non-zero" {
     let target = LlvmTarget.X86_64Linux
     let em: UnitEmitterId = test_emitter_id(1, "-O0")?
@@ -1132,7 +1159,7 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
         assert !unit_rt_ir(skipped)?.contains("@b2_test_buf_flush")
     }
 
-    // Direct `RtStoreU64` to the 4 buffer-cache `RtTls` offsets attaches on non-Wasm targets
+    // Direct `RtStoreU64` to the 4 buffer-cache `RtTls` offsets attaches on hosted native targets
     // (including `RtMode.Shared`); unrelated/dynamic offsets, `RtCell.Root`, and plain bases skip.
     let m = unit_empty_module()
     m.refs = [tcallee(0xE291), tlayout(0xE292)]
@@ -1206,6 +1233,9 @@ test "Plan 2 P1b: native library foreign exit flushes buf_flush after arena tear
     u_wasm_shr.rt_mode = .Shared
     u_wasm_shr.rt_decls = select_unit_rt_decls(runtime_decls_for(.Shared, .B32), wasm_needed)?
     assert !emit_fn_unit(u_wasm_shr)?.contains("@__blood_arena_thread_attach")
+
+    let esp_store = store_buf_ext_unit("xtensa-esp-unknown-elf", "demo.store_buf_ext", 0xE295, 0xE296)?
+    assert !emit_fn_unit(esp_store)?.contains("@__blood_arena_thread_attach")
 
     if !std.os.linux() { return }
     provide { std.os.Libc } {

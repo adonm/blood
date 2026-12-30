@@ -1137,6 +1137,61 @@ test "wasm32 and wasm32-wasip1 emit 32-bit size_t ABI for malloc, posix_memalign
         assert !u_ir.contains("@malloc(i64") && !u_ir.contains("@posix_memalign(ptr, i64")
         assert !u_ir.contains("@calloc(i64") && !u_ir.contains("@realloc(i64")
     }
+
+    // ESP-IDF aliases calloc/realloc to 16-byte-aligned runtime helpers; both declarations and
+    // B32 call sites must narrow by the unaliased canonical symbol (#12029).
+    let em = empty_module()
+    em.refs = [tcallee(0x8702u64)]
+    em.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64)]
+    let esp_cal = CSignature {
+        symbol: "calloc", kind: FfiKind.Plain,
+        params: [CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.U64 }],
+        ret: CRet.Int { scalar: BirScalar.U64 },
+        errno: false, variadic_from: Option.None, callbacks: [],
+    }
+    let esp_rea = CSignature {
+        symbol: "realloc", kind: FfiKind.Plain,
+        params: [CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.U64 }],
+        ret: CRet.Int { scalar: BirScalar.U64 },
+        errno: false, variadic_from: Option.None, callbacks: [],
+    }
+    let ef = ir_probe_fn(
+        0,
+        [BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Move }],
+        [BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue }],
+        1, [1, 1, 1, 1],
+        [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_inst(BirOp.RtAlloc { dst: 1, size: 0 }),
+            ir_probe_inst(BirOp.CCall {
+                dst: 2, errno: Option.None, sig: esp_cal,
+                args: [
+                    BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                    BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                ],
+            }),
+            ir_probe_inst(BirOp.CCall {
+                dst: 3, errno: Option.None, sig: esp_rea,
+                args: [
+                    BirCallArg.ByValue { reg: 2, convention: ParamConvention.Read },
+                    BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                ],
+            }),
+        ],
+        3,
+    )
+    em.functions.push(BirFunctionEntry { def: 0, function: ef })
+    let ew = BirWire { target: "xtensa-esp-unknown-elf", entry_abi: EntryAbi.Library, arena_capacity_bytes: 65536, unchecked_bounds: false, module: em, library: Option<AbiPlan>.None }
+    let eu_inp = ir_probe_unit(ew, [])?
+    let eu_ir = emit_fn_unit(eu_inp)?
+    assert eu_ir.contains("declare noalias ptr @memalign(i32, i32) nounwind")
+    assert eu_ir.contains("call noalias ptr @memalign(i32 16, i32 ")
+    assert eu_ir.contains("declare ptr @__blood_esp_calloc(i32, i32) nounwind")
+    assert eu_ir.contains("declare ptr @__blood_esp_realloc(ptr, i32) nounwind")
+    assert eu_ir.contains("call ptr (i32, i32) @__blood_esp_calloc(i32 ")
+    assert eu_ir.contains("call ptr (ptr, i32) @__blood_esp_realloc(ptr %csz_a0_")
+    assert !eu_ir.contains("@__blood_esp_calloc(i64") && !eu_ir.contains("@__blood_esp_realloc(i64")
+    assert !eu_ir.contains("declare ptr @calloc(") && !eu_ir.contains("declare ptr @realloc(")
 }
 
 /// A wasm32 direct call to a C `size_t` function whose extern names other types than

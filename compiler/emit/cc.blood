@@ -73,24 +73,31 @@ priv const EMIT_CC_PROFILE_FLAGS: [str; 5] = [
     "-foptimization-record-passes=loop-vectorize|inline|sroa|licm|regalloc|prolog-?epilog",
 ]
 
-priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
+priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, xtensa_literals: bool) -> Vec<str> {
+    let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto, xtensa_literals)
     if cc_target_resolved(target) is Option.Some { value: pt } {
         for f in target_forward_flags(pt.profile()) { out.push(f.clone()) }
-        if pt.is_elf() { out.push("-fPIC") }
+        if pt.is_espidf() {
+            // FreeRTOS puts static TLS on every task's stack (too much for small tasks) and
+            // esp-clang's Xtensa assembler rejects `@TPOFF`: emulate TLS so each task lazily
+            // allocates only the thread-local state it touches on the heap.
+            out.push("-femulated-tls")
+        } else if pt.is_elf() {
+            out.push("-fPIC")
+        }
     }
     out
 }
 
-priv fn cc_identity_flags_resolved_with(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, macos_deployment_target: str) -> Vec<str> {
+priv fn cc_identity_flags_resolved_with(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, macos_deployment_target: str, clang_version: str) -> Vec<str> {
     let t = cc_target_normalized(target)
-    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto)
+    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto, cc_xtensa_text_section_literals_ok(clang_version))
     if t != "" { out.push(cc_compile_target_flag_with(t, macos_deployment_target)) }
     out
 }
 
 priv fn cc_identity_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    cc_identity_flags_resolved_with(purpose, target, resolved, lto, "")
+    cc_identity_flags_resolved_with(purpose, target, resolved, lto, "", "")
 }
 
 /// Purpose flags plus the target flag (Darwin's deployment pin on Apple targets, and
@@ -111,9 +118,9 @@ priv fn cc_identity_flags(purpose: blood.drive_core.EmitPurpose, target: str, cp
     cc_identity_flags_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
 }
 
-priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, gnu2_supported: bool) -> Vec<str> needs { std.os.Libc } {
+priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, gnu2_supported: bool, xtensa_literals: bool) -> Vec<str> needs { std.os.Libc } {
     let t = cc_target_normalized(target)
-    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto)
+    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto, xtensa_literals)
     if gnu2_supported && cc_tls_gnu2_needed(kind, t) && !out.contains("-mtls-dialect=gnu2") { out.push("-mtls-dialect=gnu2") }
     if t != "" { out.push(cc_compile_target_flag_with(t, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))) }
     for f in cc_pgo_flags(pgo) { out.push(f.clone()) }
@@ -126,14 +133,15 @@ priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose,
 /// Apple SDK sysroot when the target needs one (so two Xcode selections never share an object
 /// key), and `-mtls-dialect=gnu2` for a Linux musl x86_64 `--cdylib` on Clang 19+.
 pub fn cc_target_flags_for_kind(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind) -> Vec<str> needs { std.os.Libc } {
-    let supported = cc_tls_gnu2_needed(kind, target) && (blood.drive_core.probe_clang_major(blood.drive_core.cc_program()) ?? 0u64) >= 19u64
-    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, supported)
+    let major = blood.drive_core.probe_clang_major(blood.drive_core.cc_program()) ?? 0u64
+    let supported = cc_tls_gnu2_needed(kind, target) && major >= 19u64
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, supported, major >= 20u64)
 }
 
 /// [[cc_target_flags_for_kind]] with an explicit Clang version string, so a caller holding a
 /// probed identity keys the same flags without another probe and tests pin Clang 18 vs 19.
 pub fn cc_target_flags_for_kind_with_version(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, clang_version: str) -> Vec<str> needs { std.os.Libc } {
-    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, cc_tls_gnu2_supported_version(clang_version))
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, cc_tls_gnu2_supported_version(clang_version), cc_xtensa_text_section_literals_ok(clang_version))
 }
 
 /// The `CcIdentity` for one `clang --version` + `clang -dumpmachine` probe. Pure so the Xcode and
@@ -143,7 +151,7 @@ priv fn cc_identity_probed(version_raw: str, target_raw: str, purpose: blood.dri
     CcIdentity {
         version: cc_version_normalized(version_raw),
         target: target.clone(),
-        flags: cc_identity_flags(purpose, target, cpu_override, lto),
+        flags: cc_identity_flags_resolved_with(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, "", version_raw),
     }
 }
 

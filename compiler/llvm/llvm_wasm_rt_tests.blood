@@ -1645,8 +1645,9 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
     ] {
         let link = rt_visibility(mode)
         let ir: str = ""
-        push_freestanding_globals(mut ir, target, mode, link, 65536u64, FreestandingExportFrame.Tracked, FreestandingHostExports.Anchored, pages)
-        push_freestanding_cell_and_arena(mut ir, target, link, mode, FreestandingExportFrame.Tracked, Option.None)
+        push_freestanding_alloc_globals(mut ir, pages, rt_tls_model(mode, target))
+        push_freestanding_globals(mut ir, target, mode, link, 65536u64, FreestandingExportFrame.Tracked, FreestandingHostExports.Anchored)
+        push_freestanding_cell_and_arena(mut ir, target, link, mode, FreestandingExportFrame.Tracked, Option.None, Option.None)
         if want_tls == "thread_local(initialexec)" {
             assert !ir.contains("thread_local global")
         } else {
@@ -1670,6 +1671,53 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
         assert ir.contains(clone_stack)
         assert ir.contains("@__blood_export_frame = ${link}${want_tls} global ptr null, align 8\n")
     }
+}
+
+test "ESP-IDF runtime emits emulated thread-locals, per-task arena cleanup, and C embed hooks" {
+    let rt = RtInput { target: "xtensa-esp-unknown-elf", arena_capacity_bytes: std.rt.ARENA_RTOS_SLAB_BYTES, unchecked_bounds: false, mode: RtMode.Library }
+    let ir = unit_rt_ir(rt)?
+    assert ir.contains("@__blood_arena_base = hidden thread_local global ptr null, align 8\n")
+    assert ir.contains("@__blood_arena_cap = hidden constant i64 65536, align 8\n")
+    assert ir.contains("@__blood_rt_tls = hidden thread_local global [512 x i8] zeroinitializer, align 16\n")
+    assert ir.contains("@__blood_trap_code = hidden thread_local global i32 0, align 4\n")
+    assert ir.contains("@__blood_arena_key = hidden global i32 0, align 4\n")
+    assert ir.contains("@__blood_arena_key_ok = hidden global i8 0, align 1\n")
+    assert ir.contains("declare i32 @pthread_key_create(ptr, ptr) nounwind\n")
+    assert ir.contains("declare i32 @pthread_setspecific(i32, ptr) nounwind\n")
+    assert ir.contains("declare i32 @heap_caps_get_allocated_size(ptr) nounwind\n")
+    assert ir.contains("define hidden noalias ptr @__blood_esp_calloc(i32 %n, i32 %sz) #0 {\n")
+    assert ir.contains("define hidden noalias ptr @__blood_esp_realloc(ptr %p, i32 %sz) #0 {\n")
+    assert ir.contains("define weak hidden i128 @__multi3(i128 %a, i128 %b) #0 {\n")
+    assert ir.contains("define weak hidden i32 @__truncsfhf2(float %a) #0 {\n")
+    assert ir.contains("define hidden void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\n")
+    let dtor_start = ir.find("void @__blood_arena_thread_dtor(ptr %v)")?
+    let dtor_end = ir.find_from("\n}\n", dtor_start)?
+    assert !ir[dtor_start..dtor_end].contains("llvm.threadlocal.address")
+    assert ir.contains("%want = xor i64 %v64, ${std.rt.ARENA_TAIL_TAG}\n")
+    assert ir.contains("call void @free(ptr %v)")
+    assert ir.contains("define hidden void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  br label %retry\n")
+    assert ir.contains("call i32 @pthread_key_create(ptr @__blood_arena_key, ptr @__blood_arena_thread_dtor)")
+    assert ir.contains("call i32 @pthread_setspecific(i32 %key, ptr %base)")
+    assert ir.contains("define i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n")
+    assert ir.contains("define void @blood_thread_leave() nounwind #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  call void @__blood_arena_thread_attach()\n  ret void\n}\n")
+    assert ir.contains("define i32 @blood_last_trap_code() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  ret i32 %c\n}\n")
+    assert ir.contains("define ptr @blood_last_trap_msg() nounwind #0 {\nentry:\n  ret ptr @.blood_empty_msg\n}\n")
+    assert ir.contains("define i32 @blood_cdylib_last_trap() nounwind #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c = load i32, ptr %cp, align 4\n  %any = icmp ne i32 %c, 0\n  %r = zext i1 %any to i32\n  ret i32 %r\n}\n")
+    assert ir.contains("s0:\n  %c0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %n32_0 = trunc i64 %value to i32\n  %n0 = inttoptr i32 %n32_0 to ptr\n  store ptr %n0, ptr %c0, align 4\n  %ata_nz0 = icmp ne i64 %value, 0\n  br i1 %ata_nz0, label %s0_ata, label %s0_done\ns0_ata:\n  call void @__blood_arena_thread_attach()\n  br label %s0_done\ns0_done:\n  ret void\n")
+    assert !ir.contains("@__blood_export_jmp")
+    let bf = unit_sym("@b2_test_buf_flush")?
+    let ir_flush = unit_rt_ir(RtInput { target: "xtensa-esp-unknown-elf", arena_capacity_bytes: std.rt.ARENA_RTOS_SLAB_BYTES, unchecked_bounds: false, mode: RtMode.Library, buf_flush_sym: Option<UnitSym>.Some(bf) })?
+    assert ir_flush.contains("declare hidden fastcc i8 @b2_test_buf_flush() #0\n")
+    assert ir_flush.contains("call void @free(ptr %base)\n  br label %done\ndone:\n  call fastcc i8 @b2_test_buf_flush()\n  ret void")
+    assert thread_exit_attach(LlvmTarget.XtensaEsp32s3)
+    assert thread_exit_hook(RtMode.Library, LlvmTarget.XtensaEsp32s3)
+    assert thread_exit_hook(RtMode.Program, LlvmTarget.XtensaEsp32s3)
+    assert !thread_exit_hook(RtMode.Shared, LlvmTarget.XtensaEsp32s3)
+    assert thread_exit_hook(RtMode.Library, LlvmTarget.X86_64Linux)
+    assert !thread_exit_hook(RtMode.Library, LlvmTarget.Wasm32Unknown)
+    assert blood.link.arena_capacity_for("xtensa-esp-unknown-elf") == std.rt.ARENA_RTOS_SLAB_BYTES
+    assert blood.link.arena_capacity_for("x86_64-unknown-linux-gnu") == std.rt.ARENA_SLAB_BYTES
+    assert std.rt.ARENA_RTOS_SLAB_BYTES == 65536
 }
 
 priv fn push_i128_bin_harness(mut harness: str, name: str, rhs: str) {
