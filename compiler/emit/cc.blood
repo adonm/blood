@@ -7,7 +7,7 @@ priv struct CcJob {
     priv unit: u64
     priv ll: str
     priv obj: str
-    /// Object basename (`o<hex>.o`), matching `blood.conduct.ShardObjReceipt.obj_path`.
+    /// Object basename (`o<hex>.o`).
     priv obj_name: str
     priv cached: Option<str>
     priv label: str
@@ -73,8 +73,8 @@ priv const EMIT_CC_PROFILE_FLAGS: [str; 5] = [
     "-foptimization-record-passes=loop-vectorize|inline|sroa|licm|regalloc|prolog-?epilog",
 ]
 
-priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
+priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, xtensa_literals: bool) -> Vec<str> {
+    let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto, xtensa_literals)
     if cc_target_resolved(target) is Option.Some { value: pt } {
         for f in target_forward_flags(pt.profile()) { out.push(f.clone()) }
         if pt.is_espidf() {
@@ -89,24 +89,38 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
     out
 }
 
-priv fn cc_identity_flags_resolved_with(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, macos_deployment_target: str) -> Vec<str> {
+priv fn cc_identity_flags_resolved_with(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, macos_deployment_target: str, clang_version: str) -> Vec<str> {
     let t = cc_target_normalized(target)
-    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto)
+    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto, cc_xtensa_text_section_literals_ok(clang_version))
     if t != "" { out.push(cc_compile_target_flag_with(t, macos_deployment_target)) }
     out
 }
 
 priv fn cc_identity_flags_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    cc_identity_flags_resolved_with(purpose, target, resolved, lto, "")
+    cc_identity_flags_resolved_with(purpose, target, resolved, lto, "", "")
 }
 
+/// Purpose flags plus the target flag (Darwin's deployment pin on Apple targets, and
+/// `--target=<triple>` for every other non-empty target including ELF cross-targets and Windows).
+/// Derived from the normalized target, so a probe and the cached identity rebuild the same
+/// `CcIdentity`. Every resolved target takes checkout-independent compilation directories
+/// (`-ffile-compilation-dir=.`, `-fdebug-compilation-dir=.`); Windows targets also pin dynamic
+/// UCRT (`-fms-runtime-lib=dll`), and COFF targets zero COFF timestamps
+/// (`-mno-incremental-linker-compatible`).
+/// ELF targets keep `-fPIC` so `RtMode.Library`, `RtMode.Shared`, `RtMode.Resident`, and unflagged
+/// `GlueShard`/`ConstShard` objects remain non-PIE PIC and can enter a dylib; `RtMode.Program` and
+/// `RtMode.HostExport` `FnShard` and runtime IR also emit `PIE Level = 2` (see
+/// [[compiler.shard_add_elf_pie_flags]]), are keyed separately by `rt_mode` and IR digest, and
+/// cannot enter a dylib.
+/// A WebAssembly object is position-independent by construction, and `-fPIC` there only buys
+/// the module a GOT it never needs (18% more `.wasm`), so wasm32 takes none.
 priv fn cc_identity_flags(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode) -> Vec<str> {
     cc_identity_flags_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
 }
 
-priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, gnu2_supported: bool) -> Vec<str> needs { std.os.Libc } {
+priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, gnu2_supported: bool, xtensa_literals: bool) -> Vec<str> needs { std.os.Libc } {
     let t = cc_target_normalized(target)
-    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto)
+    let out = cc_pre_target_flags_resolved(purpose, t, resolved, lto, xtensa_literals)
     if gnu2_supported && cc_tls_gnu2_needed(kind, t) && !out.contains("-mtls-dialect=gnu2") { out.push("-mtls-dialect=gnu2") }
     if t != "" { out.push(cc_compile_target_flag_with(t, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))) }
     for f in cc_pgo_flags(pgo) { out.push(f.clone()) }
@@ -119,14 +133,15 @@ priv fn cc_target_flags_for_kind_resolved(purpose: blood.drive_core.EmitPurpose,
 /// Apple SDK sysroot when the target needs one (so two Xcode selections never share an object
 /// key), and `-mtls-dialect=gnu2` for a Linux musl x86_64 `--cdylib` on Clang 19+.
 pub fn cc_target_flags_for_kind(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind) -> Vec<str> needs { std.os.Libc } {
-    let supported = cc_tls_gnu2_needed(kind, target) && (blood.drive_core.probe_clang_major(blood.drive_core.cc_program()) ?? 0u64) >= 19u64
-    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, supported)
+    let major = blood.drive_core.probe_clang_major(blood.drive_core.cc_program()) ?? 0u64
+    let supported = cc_tls_gnu2_needed(kind, target) && major >= 19u64
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, supported, major >= 20u64)
 }
 
 /// [[cc_target_flags_for_kind]] with an explicit Clang version string, so a caller holding a
 /// probed identity keys the same flags without another probe and tests pin Clang 18 vs 19.
 pub fn cc_target_flags_for_kind_with_version(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode, kind: blood.drive_core.LinkKind, clang_version: str) -> Vec<str> needs { std.os.Libc } {
-    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, cc_tls_gnu2_supported_version(clang_version))
+    cc_target_flags_for_kind_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, pgo, kind, cc_tls_gnu2_supported_version(clang_version), cc_xtensa_text_section_literals_ok(clang_version))
 }
 
 /// The `CcIdentity` for one `clang --version` + `clang -dumpmachine` probe. Pure so the Xcode and
@@ -136,7 +151,7 @@ priv fn cc_identity_probed(version_raw: str, target_raw: str, purpose: blood.dri
     CcIdentity {
         version: cc_version_normalized(version_raw),
         target: target.clone(),
-        flags: cc_identity_flags(purpose, target, cpu_override, lto),
+        flags: cc_identity_flags_resolved_with(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, "", version_raw),
     }
 }
 
@@ -367,6 +382,7 @@ pub fn link_spec_for_kind_with_support(spec: NativeLinkSpec, kind: blood.drive_c
         name: u.name.clone(),
         root: u.root.clone(),
         is_external: u.is_external,
+        archive_roots: u.archive_roots.clone(),
     } for u in spec.units]
     NativeLinkSpec {
         inputs: spec.inputs.clone(),
@@ -461,10 +477,9 @@ priv fn link_package_with_host(
         && plan.thinlto_cache_dir is .Some(p0) && p0 != ""
         && eff_plan.thinlto_cache_dir is .Some(e0) && e0 != ""
     let is_rel_thin = (plan.purpose is .Release) && (eff_plan.knobs.lto is .Thin)
-    // Only ELF `ld.lld` and COFF `lld-link` honor the shared cache policy; Mach-O `ld64` and
-    // Wasm stay on the per-DB cache (ld64 would still prune its shared directory unsynchronized).
-    let shared_fmt = is_elf || (link_fmt is .Coff)
-    let shared_eligible = !shared_disable && has_shared_dirs && is_rel_thin && shared_fmt
+    // Format eligibility is owned by `link_shared_thinlto_format_ok` via the two predicates below.
+    let is_wasm = link_fmt is .Wasm
+    let shared_eligible = !shared_disable && has_shared_dirs && is_rel_thin
         && blood.drive_core.link_is_image(plan.kind)
         && blood.drive_core.link_inputs_safe_for_shared_thinlto(eff_plan.target, eff_inputs)
         && blood.drive_core.link_plan_safe_for_shared_thinlto(eff_plan)
@@ -532,32 +547,43 @@ priv fn link_package_with_host(
                     .None => (.Absent, false)
                 }
                 eff_plan.knobs.lld_tlsdesc = lld_tlsdesc
-                if blood.drive_core.link_lto_flag(
+                // Wasm invokes `wasm-ld` directly (carrying `--lto-O<n>` in `link_wasm_args`), so
+                // `link_lto_flag` returns `None`; `cc_prog` is still required above so
+                // `link_objects_with`'s `link_knobs_for_driver` keeps `thinlto_cache_shared`.
+                let lto_active = is_wasm || (blood.drive_core.link_lto_flag(
                     eff_plan.target, eff_plan.purpose, lld, eff_plan.knobs.lto,
-                ) is .Some(_) {
+                ) is .Some(_))
+                if lto_active {
                     if blood.drive_core.link_thinlto_cache_dir(
                         eff_plan, lld, eff_plan.knobs,
                     ) is .Some(eff_dir) {
                         let tlsdesc = blood.drive_core.link_tls_args_for(
                             eff_plan, lld, eff_plan.knobs,
                         ).len() > 0
-                        // Non-ELF targets (including Windows COFF Release ThinLTO, which passes
+                        // ELF proves `ld.lld` and Wasm proves `wasm-ld` (both matching
+                        // `link_objects_with` dispatch). Windows COFF Release ThinLTO passes
                         // `-flto=thin` so `link_win_lld_argv` rejects it and `clang` drives the
-                        // link) have `elf_choice == None` and fail closed to per-DB (or disable on
-                        // alias) until they have a dispatch-matched linker proof.
-                        let proved_linker: Option<ThinLtoLinkerIdentity> = match elf_choice {
-                            .Some(choice) => emit_thinlto_prove_linker(
-                                emit_toolchain_cache_dir(),
-                                eff_plan.target,
-                                cc_path,
-                                prog,
-                                choice,
-                                eff_inputs.ld_flags,
-                            ),
-                            .None => .None,
+                        // link; it fails closed to per-DB (or disables on alias) until it has a
+                        // dispatch-matched linker proof.
+                        let proved_linker: Option<ThinLtoLinkerIdentity> = if is_wasm {
+                            emit_thinlto_prove_wasm_linker(emit_toolchain_cache_dir())
+                        } else {
+                            match elf_choice {
+                                .Some(choice) => emit_thinlto_prove_linker(
+                                    emit_toolchain_cache_dir(),
+                                    eff_plan.target,
+                                    cc_path,
+                                    prog,
+                                    choice,
+                                    eff_inputs.ld_flags,
+                                ),
+                                .None => .None,
+                            }
                         }
+                        let pinned_wasm_ld: Option<str> = .None
                         let prepared = match proved_linker {
                             .Some(linker) => {
+                                if is_wasm { pinned_wasm_ld = .Some(linker.program.clone()) }
                                 let digest = emit_thinlto_partition_digest(
                                     eff_plan, tcc, tlsdesc, linker, eff_inputs.ld_flags,
                                 )
@@ -571,6 +597,9 @@ priv fn link_package_with_host(
                             .Locked { fd } => {
                                 shared_thinlto_dir = .Some(eff_dir.clone())
                                 eff_plan.knobs.thinlto_cache_shared = true
+                                if pinned_wasm_ld is .Some(wld_prog) {
+                                    eff_plan.knobs.probed_lld = .Some(.At { path: wld_prog })
+                                }
                                 .Some(move fd)
                             }
                             .FallbackPerDb => .None,
@@ -685,26 +714,13 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         let cache = if tcc.trust is .Unverified { Option<str>.None } else { plan.thinlto_cache_dir.clone() }
         (cache, plan.wasm_lto_features.clone(), plan.lto_cpu.clone(), plan.lto_features.clone())
     }
-    // List every `LinkPlan` field (including defaulted fields) explicitly here because there is no `..plan.clone()` spread.
     blood.drive_core.LinkPlan {
-        objects: plan.objects.clone(),
-        out_path: plan.out_path.clone(),
-        purpose: plan.purpose,
-        target: plan.target,
-        keep_syms: plan.keep_syms,
-        debug_symbols: plan.debug_symbols,
-        kind: plan.kind,
-        export_symbols: plan.export_symbols.clone(),
-        state_abi: plan.state_abi,
         thinlto_cache_dir,
         wasm_lto_features,
         lto_cpu,
         lto_features,
         knobs,
-        rt_prefix: plan.rt_prefix.clone(),
-        macos_minos: plan.macos_minos,
-        output_mode: plan.output_mode,
-        header: plan.header.clone(),
+        ..plan.clone()
     }
 }
 
@@ -931,13 +947,12 @@ priv fn emit_thinlto_lower_hex(s: str, at: u64, len: u64) -> bool {
 }
 
 /// The shared host ThinLTO partition directory for `cc` and `target`, or `None` when `cc` is
-/// unverified, `target` is not ELF or COFF, `host_cache` is the build's own `objs_dir`, or
+/// unverified, `target` is not ELF, COFF, or Wasm, `host_cache` is the build's own `objs_dir`, or
 /// `host_cache` is not a valid managed cache root. Mach-O `ld64` rejects the shared cache policy
-/// and would still prune its shared directory unsynchronized, and Wasm keeps its own per-DB cache.
+/// and would still prune its shared directory unsynchronized.
 pub fn emit_thinlto_cache_dir(host_cache: str, objs_dir: str, cc: CcIdentity, target: blood.drive_core.Target) -> Option<str> {
     if cc.trust is .Unverified { return Option.None }
-    let fmt = target.obj_format()
-    if !((fmt is compiler.ObjFormat.Elf) || (fmt is compiler.ObjFormat.Coff)) { return Option.None }
+    if !blood.drive_core.link_shared_thinlto_format_ok(target.obj_format()) { return Option.None }
     let Option.Some { value: hc } = emit_host_cache_guard(host_cache, emit_trim_slash(objs_dir)) else { return Option.None }
     let flavor = std.path.host_flavor()
     if !emit_thinlto_hc_valid(flavor, hc) { return Option.None }
@@ -945,7 +960,8 @@ pub fn emit_thinlto_cache_dir(host_cache: str, objs_dir: str, cc: CcIdentity, ta
     Option.Some { value: std.path.join_in(flavor, std.path.join_in(flavor, hc, "thinlto"), emit_thinlto_partition_hex(tcc)) }
 }
 
-/// Proved ELF `ld.lld` identity encoded into [[ThinLtoPartitionKey]]: the [[lp_lld_tag]] of the
+/// Proved linker identity (`ld.lld` or `wasm-ld`) encoded into [[ThinLtoPartitionKey]]: the tag
+/// ([[lp_lld_tag]] or `"wasm-ld"`) of the
 /// resolved choice, selected path (`argv[0]` / directory), canonical target, and 256-bit tool
 /// identity digest from [[tool_content]] under the trusted-toolchain contract (embedded ELF64
 /// `NT_GNU_BUILD_ID` or Mach-O `LC_UUID` unless absent or `BLOOD_VERIFY=1` / `full`; no `stat`
@@ -999,9 +1015,24 @@ priv fn emit_thinlto_prove_linker(
     })
 }
 
+/// Prove and identify the concrete `wasm-ld` executable for a shared ThinLTO WebAssembly link,
+/// delegating to [[prove_wasm_ld]] (shared with `prove_native_inputs`). Requires an absolute
+/// invoked path so `link_objects_with` can pin and execute that exact entry without re-searching
+/// `PATH` (while keeping `argv[0]` intact for `wasm-ld -> lld` multi-call symlinks).
+priv fn emit_thinlto_prove_wasm_linker(cache_dir: str) -> Option<ThinLtoLinkerIdentity> needs { std.os.Libc } {
+    let proved = prove_wasm_ld(cache_dir) ?? return .None
+    if !std.path.is_abs_in(std.path.host_flavor(), proved.program) { return .None }
+    .Some(ThinLtoLinkerIdentity {
+        lld_tag: "wasm-ld",
+        program: proved.program,
+        real_path: proved.real_path,
+        digest: proved.digest,
+    })
+}
+
 /// Domain-separated 256-bit digest of the shared ThinLTO partition identity: compiler identity,
-/// canonical target triple, backend CPU and features (plus `wasm_lto_features` as defensive keying;
-/// Wasm does not enter the shared ThinLTO path), the probed TLS dialect (`tlsdesc`), the proved
+/// canonical target triple, backend CPU and features (including `wasm_lto_features` for
+/// WebAssembly), the probed TLS dialect (`tlsdesc`), the proved
 /// linker identity ([[tool_content]] trusted-toolchain contract), and ordered `ld_flags`.
 priv fn emit_thinlto_partition_digest(
     plan: blood.drive_core.LinkPlan,

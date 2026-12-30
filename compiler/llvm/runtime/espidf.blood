@@ -201,7 +201,7 @@ priv fn espidf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     push_freestanding_f16_libcalls(mut out, "weak ${link}")
     push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: thread_exit_hook(rt.mode, target) }, target)
     out.push("\n")
-    push_freestanding_traps_and_fail(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: rt.ignore_site, target })
+    push_freestanding_traps_and_fail(mut out, target, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: false, ignore_site: rt.ignore_site, target })
     let arena_release = emit_rt_arena_release_decl(mut out, rt)
     let scratch_rel = match arena_release {
         Option.Some { value: rel } => "  %r = call fastcc i8 ${rel.raw}()\n"

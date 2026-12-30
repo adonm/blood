@@ -136,6 +136,9 @@ priv fn cc_identity_for_target(cc: CcIdentity, target: blood.drive_core.Target) 
     for f in target_forward_flags(target.profile()) {
         if !native_flags_has_option(flags, f) { flags.push(f.clone()) }
     }
+    if target.is_espidf() && cc_xtensa_text_section_literals_ok(cc.version) && !flags.contains("-mtext-section-literals") {
+        flags.push("-mtext-section-literals")
+    }
     CcIdentity { version: cc.version.clone(), target: target.triple(), flags, backend: cc.backend, trust: cc.trust }
 }
 
@@ -149,7 +152,7 @@ priv fn cc_flag_is_target_bound(f: str) -> bool {
         || f == "-arch" || f == "-target-arch-variant"
         || f == "-darwin-target-variant" || f == "-darwin-target-variant-triple"
         || f.starts_with("-Xarch_")
-        || f == "-fPIC" || f == "-femulated-tls"
+        || f == "-fPIC" || f == "-femulated-tls" || f == "-mtext-section-literals"
 }
 
 /// The flags `p`'s OS and object format require of every `.ll` and C compile, in argv order:
@@ -204,16 +207,26 @@ priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>)
     }
 }
 
+/// Whether `version` is a Clang new enough to accept `-mtext-section-literals`; esp-clang 19.1.2
+/// rejects the flag with duplicate `.LCPI` labels, while esp-clang 20.1.1+ and newer upstream
+/// Clang accept it.
+/// With the integrated assembler Xtensa literal pools already land in `.literal.*` beside
+/// `.text.*`; the flag keeps the external assembler's pools in `.text.<fn>` too so `l32r` stays
+/// inside its 256 KiB negative range when ESP-IDF maps `.rodata.*` separately from flash text.
+priv fn cc_xtensa_text_section_literals_ok(version: str) -> bool {
+    (blood.drive_core.clang_version_major(version) ?? 0u64) >= 20u64
+}
+
 /// `purpose`'s flags for `target`: `Release` asks clang for `-flto=thin` or `-flto=full` when
 /// `lto` says this compile links through a bitcode-reading linker (including WebAssembly, whose
 /// `wasm-ld` reads both), while honoring explicit `LtoMode.Off` so portable `--emit-ir` exports
 /// stay free of `-flto`. `Dev`/`Test` never pass it, so the 29 ms inner loop
 /// keeps native `-O0` objects a plain `ld`/debugger can read.
 priv fn emit_cc_flags_for_cpu(purpose: blood.drive_core.EmitPurpose, target: str, cpu_override: str, lto: blood.drive_core.LtoMode) -> Vec<str> {
-    emit_cc_flags_for_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto)
+    emit_cc_flags_for_resolved(purpose, target, ResolvedCpu.Override { value: cpu_override.clone() }, lto, false)
 }
 
-priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode) -> Vec<str> {
+priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target: str, resolved: ResolvedCpu, lto: blood.drive_core.LtoMode, xtensa_literals: bool) -> Vec<str> {
     let wasm = match cc_parsed_target(target) {
         Option.Some { value: pt } => pt.is_wasm()
         Option.None => false
@@ -256,6 +269,11 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         out.push("-target-feature")
         out.push("-Xclang")
         out.push("-bool")
+        if xtensa_literals {
+            // ESP-IDF v6 maps .rodata.*.literal into DROM; keep Xtensa literals in the function's
+            // text section so l32r's 256 KiB negative reach holds for larger Blood archives.
+            out.push("-mtext-section-literals")
+        }
     }
     for f in EMIT_CC_BASE_FLAGS {
         // Apple ld does not consume __DATA,__llvm_addrsig (only ELF ld.lld uses --icf=safe)
