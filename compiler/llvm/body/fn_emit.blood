@@ -595,7 +595,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
             else if abi.params[p] is ParamAbi.RefPtr { via: RefVia.ThinView, .. } {
                 let pal = ptr_bytes(memo.abi.ptr)
                 fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
-                out.push("  %vcell_"); out.push_u64(idu); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                push_alloca_ir(mut out, fe.target, "%vcell_${idu}", "ptr", pal); push_inst_end(mut out, fe)
                 out.push("  store ptr "); out.push(static_arg_name(p)); out.push(", ptr %vcell_"); out.push_u64(idu); out.push(", align "); out.push_u64(pal); push_inst_end(mut out, fe)
                 let cell: str = "%vcell_"; cell.push_u64(idu)
                 SlotStorage.SsaView { ptr: static_arg_name(p), cell }
@@ -605,7 +605,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
         } else {
             if own && abi.params[p] is ParamAbi.Coerced {
                 fn_frame_charge(mut frame_bytes, mut frame_align, 16u64, 8u64, "param $p")?
-                out.push("  %pbuf_"); out.push_u64(p); out.push(" = alloca { i64, i64 }, align 8"); push_inst_end(mut out, fe)
+                push_alloca_ir(mut out, fe.target, "%pbuf_${p}", "{ i64, i64 }", 8u64); push_inst_end(mut out, fe)
             }
             if own && abi.params[p] is ParamAbi.AggregateByMovePtr { .. } {
                 // A moved aggregate is bound to the caller's own place: no entry cell and no copy, so
@@ -613,7 +613,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 slots[idu] = SlotStorage.Ptr { name: static_arg_name(p) }
                 if slot.guarded {
                     fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
-                    out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
+                    push_alloca_ir(mut out, fe.target, "%full_${idu}", "i1", 1u64); push_inst_end(mut out, fe)
                     out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
                 }
             } else if homes.slots[idu] is SlotHome.Own {
@@ -621,10 +621,12 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 let align = sl.align
                 fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, align, "slot $id")?
                 let sname = static_slot_name(idu)
-                out.push("  "); out.push(sname); out.push(" = alloca "); push_mem_ty(mut out, m, mut memo, slot.ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                let stty: str = ""
+                push_mem_ty(mut stty, m, mut memo, slot.ty)
+                push_alloca_ir(mut out, fe.target, sname, stty, align); push_inst_end(mut out, fe)
                 if slot.guarded {
                     fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "slot $id guard")?
-                    out.push("  %full_"); out.push_u64(idu); out.push(" = alloca i1, align 1"); push_inst_end(mut out, fe)
+                    push_alloca_ir(mut out, fe.target, "%full_${idu}", "i1", 1u64); push_inst_end(mut out, fe)
                     out.push("  store i1 false, ptr %full_"); out.push_u64(idu); out.push(", align 1"); push_inst_end(mut out, fe)
                 }
                 slots[idu] = SlotStorage.Ptr { name: sname }
@@ -632,7 +634,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 let cell: str = "%lptr_"; cell.push_u64(idu)
                 let pal = ptr_bytes(memo.abi.ptr)
                 fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
-                out.push("  "); out.push(cell); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
+                push_alloca_ir(mut out, fe.target, cell, "ptr", pal); push_inst_end(mut out, fe)
                 slots[idu] = SlotStorage.IndirectPtr { cell }
             } else if homes.slots[idu] is SlotHome.Staged {
                 slots[idu] = SlotStorage.Ptr { name: "" }
@@ -658,7 +660,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
         let rsa: TypeLayout = type_size_align(m, mut memo.abi, f.return_type)
         if rsa.size < 16 || rsa.align < 8 {
             fn_frame_charge(mut frame_bytes, mut frame_align, 16u64, 8u64, "return buffer")?
-            out.push("  %retbuf = alloca { i64, i64 }, align 8"); push_inst_end(mut out, fe)
+            push_alloca_ir(mut out, fe.target, "%retbuf", "{ i64, i64 }", 8u64); push_inst_end(mut out, fe)
         }
     }
     let n_regs = f.reg_types.len()
@@ -675,7 +677,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                     let (ty, align): (str, u64) = reg_alloca_ty_align(m, mut memo, id)
                     let rsize = if rl.size < 16u64 && ty == WORD_PAIR_TY { 16u64 } else { rl.size }
                     fn_frame_charge(mut frame_bytes, mut frame_align, rsize, align, "register $i")?
-                    out.push("  %areg_"); out.push_u64(i); out.push(" = alloca "); out.push(ty); out.push(", align "); out.push_u64(align); push_inst_end(mut out, fe)
+                    push_alloca_ir(mut out, fe.target, "%areg_${i}", ty, align); push_inst_end(mut out, fe)
                 }
                 RegHome.Dead | RegHome.BorrowPlace { .. } | RegHome.InlinePlace | RegHome.DestBuf { .. } => ()
                 RegHome.DestSret => fail BodyGap { reason: "register $i is homed at sret, which has no storage pointer" }

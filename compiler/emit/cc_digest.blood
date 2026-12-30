@@ -300,7 +300,8 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     }
     let resolved = cc_resolve_cpu_override_for_host(path, norm, cc_cpu_override(), host)
     let gnu2 = cc_tls_gnu2_supported_version(version)
-    let xtensa_literals = cc_xtensa_text_section_literals_ok(version)
+    let espidf = target_info is .Some(pt) && pt.is_espidf()
+    let xtensa_literals = espidf && cc_probe_xtensa_text_section_literals(path)
     let base_flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, norm, resolved, cc_lto_policy_with_raw(cc_path, path, norm, purpose, kind, knobs.lto), pgo, kind, gnu2, xtensa_literals), knobs.opt)
     let sysroot: Option<str> = if target_info is .Some(pt) && pt.is_android() {
         blood.drive_core.android_ndk_sysroot_for(path)
@@ -311,7 +312,7 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     if target_info is .Some(pt) && pt.os() is compiler.TargetOsKind.MacOs {
         flags = blood.drive_core.cc_flags_with_apple_sysroot(move flags, blood.drive_core.macos_link_sdk_for(eff_cc))
     }
-    CcIdentity { version, target: norm, flags, trust }
+    CcIdentity { version, target: norm, flags, trust, xtensa_text_section_literals: xtensa_literals }
 }
 
 priv fn emit_cc_digest_clang_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {

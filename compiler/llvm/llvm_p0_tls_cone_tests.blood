@@ -119,17 +119,17 @@ test "cc restricts -mtls-dialect=gnu2 to Clang 19+ x86_64 Linux musl CDylib and 
             assert blood.emit.cc_tls_gnu2_needed(cd, target) == musl
             for kind in [blood.drive_core.LinkKind.Executable, blood.drive_core.LinkKind.Dylib, blood.drive_core.LinkKind.HostExport, blood.drive_core.LinkKind.StaticLib] {
                 assert !blood.emit.cc_tls_gnu2_needed(kind, target)
-                let kind_flags = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, kind, clang19)
+                let kind_flags = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, kind, clang19, false)
                 assert !kind_flags.contains("-mtls-dialect=gnu2")
             }
-            let flags19 = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, cd, clang19)
+            let flags19 = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, cd, clang19, false)
             assert flags19.contains("-fPIC") && flags19.contains("-mtls-dialect=gnu2") == musl
-            let flags18 = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, cd, clang18)
+            let flags18 = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, cd, clang18, false)
             assert flags18.contains("-fPIC") && !flags18.contains("-mtls-dialect=gnu2")
         }
         for target in ["aarch64-unknown-linux-gnu", "arm64-unknown-linux-gnu", "i686-unknown-linux-gnu", "arm64-apple-darwin", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "wasm32-wasip1"] {
             assert !blood.emit.cc_tls_gnu2_needed(cd, target)
-            let flags = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, cd, clang19)
+            let flags = blood.emit.cc_target_flags_for_kind_with_version(blood.drive_core.EmitPurpose.Release, target, "", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, cd, clang19, false)
             assert !flags.contains("-mtls-dialect=gnu2")
         }
         let base = blood.emit.NativeLinkSpec { c_sources: ["shim.c"], c_flags: [] }

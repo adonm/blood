@@ -20,7 +20,14 @@ priv fn emit_cc_profile_identity(cc: CcIdentity) -> CcIdentity {
     for f in EMIT_CC_PROFILE_FLAGS {
         if !flags.contains(f) { flags.push(f.clone()) }
     }
-    CcIdentity { version: cc.version.clone(), target: cc.target.clone(), flags, backend: CcBackend.Clang, trust: cc.trust }
+    CcIdentity {
+        version: cc.version.clone(),
+        target: cc.target.clone(),
+        flags,
+        backend: CcBackend.Clang,
+        trust: cc.trust,
+        xtensa_text_section_literals: cc.xtensa_text_section_literals,
+    }
 }
 
 /// Optional target CPU flag for builds: honors `cpu_override` (`BLOOD_CPU`: `"generic"`/
@@ -136,10 +143,17 @@ priv fn cc_identity_for_target(cc: CcIdentity, target: blood.drive_core.Target) 
     for f in target_forward_flags(target.profile()) {
         if !native_flags_has_option(flags, f) { flags.push(f.clone()) }
     }
-    if target.is_espidf() && cc_xtensa_text_section_literals_ok(cc.version) && !flags.contains("-mtext-section-literals") {
+    if target.is_espidf() && cc.xtensa_text_section_literals && !flags.contains("-mtext-section-literals") {
         flags.push("-mtext-section-literals")
     }
-    CcIdentity { version: cc.version.clone(), target: target.triple(), flags, backend: cc.backend, trust: cc.trust }
+    CcIdentity {
+        version: cc.version.clone(),
+        target: target.triple(),
+        flags,
+        backend: cc.backend,
+        trust: cc.trust,
+        xtensa_text_section_literals: target.is_espidf() && cc.xtensa_text_section_literals,
+    }
 }
 
 /// Whether `f` in `CcIdentity.flags` only holds for the identity's own target (see
@@ -205,16 +219,6 @@ priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>)
             }
         }
     }
-}
-
-/// Whether `version` is a Clang new enough to accept `-mtext-section-literals`; esp-clang 19.1.2
-/// rejects the flag with duplicate `.LCPI` labels, while esp-clang 20.1.1+ and newer upstream
-/// Clang accept it.
-/// With the integrated assembler Xtensa literal pools already land in `.literal.*` beside
-/// `.text.*`; the flag keeps the external assembler's pools in `.text.<fn>` too so `l32r` stays
-/// inside its 256 KiB negative range when ESP-IDF maps `.rodata.*` separately from flash text.
-priv fn cc_xtensa_text_section_literals_ok(version: str) -> bool {
-    (blood.drive_core.clang_version_major(version) ?? 0u64) >= 20u64
 }
 
 /// `purpose`'s flags for `target`: `Release` asks clang for `-flto=thin` or `-flto=full` when

@@ -1673,6 +1673,18 @@ test "freestanding TLS globals use rt_tls_model across targets and modes" {
     }
 }
 
+test "runtime target policy centralizes Xtensa local linkage and aligned allocation choices" {
+    assert rt_target_policy(LlvmTarget.XtensaEsp32s3) is RtTargetPolicy.EspIdf
+    assert rt_target_policy(LlvmTarget.Wasm32Unknown) is RtTargetPolicy.Wasm
+    assert rt_target_policy(LlvmTarget.X86_64Linux) is RtTargetPolicy.Hosted
+    assert RtTargetPolicy.EspIdf.local_link() == "internal"
+    assert RtTargetPolicy.Hosted.local_link() == "private"
+    assert RtTargetPolicy.EspIdf.spill_alloc().contains("memalign(i32 16, i32 %b32)")
+    assert RtTargetPolicy.Hosted.spill_alloc().contains("malloc(i32 %b32)")
+    assert RtTargetPolicy.EspIdf.plain_alloc().contains("memalign(i32 16, i32 %s_arg)")
+    assert RtTargetPolicy.Wasm.plain_alloc().contains("malloc(i32 %s_arg)")
+}
+
 test "ESP-IDF runtime emits emulated thread-locals, per-task arena cleanup, and C embed hooks" {
     let rt = RtInput { target: "xtensa-esp-unknown-elf", arena_capacity_bytes: std.rt.ARENA_RTOS_SLAB_BYTES, unchecked_bounds: false, mode: RtMode.Library }
     let ir = unit_rt_ir(rt)?

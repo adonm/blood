@@ -1050,6 +1050,8 @@ priv fn probe_cc_cached(store_dir: str, cc_path: str, purpose: blood.drive_core.
     let (path, version, target, trust) = probe_cc_meta_with(store_dir, cc_path, true, .FromProbedTarget)?
     let resolved = cc_cpu_override_for(path, target)
     let lto = cc_lto_policy_with_raw(cc_path, path, target, purpose, .Executable, .None)
-    let flags = cc_identity_flags_resolved_with(purpose, target, resolved, lto, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV), version)
-    CcIdentity { version, target, flags, trust }
+    let espidf = cc_target_resolved(target) is .Some(pt) && pt.is_espidf()
+    let xtensa_literals = espidf && cc_probe_xtensa_text_section_literals(path)
+    let flags = cc_identity_flags_resolved_with(purpose, target, resolved, lto, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV), xtensa_literals)
+    CcIdentity { version, target, flags, trust, xtensa_text_section_literals: xtensa_literals }
 }
