@@ -203,6 +203,8 @@ pub struct FnEmitter {
     /// Scoped `!alias.scope` / `!noalias` metadata suffix active for the current validated
     /// triangular-loop element load or store; empty for all other instructions.
     pub active_alias_md: str = ""
+    /// The [[compiler.LoopGuard]] flag the bounds checks of the op being written lean on, or `""`.
+    pub bounds_guard: str = ""
     priv clmul_override: ClmulOverride = .Auto
     priv clmul_twin_callees: Vec<u32> = []
     /// Resolved ancestor register for each zero-offset H6 `DestField` (moved from

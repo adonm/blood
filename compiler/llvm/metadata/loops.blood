@@ -410,6 +410,15 @@ pub fn block_on_cycle(cycles: BlockCycles, id: u32) -> bool {
     }
 }
 
+/// Whether `cycles` contains at least one block on a CFG cycle (unlike `on_cycle.len() > 0`,
+/// which is also true for reverse-numbered acyclic CFGs where every entry is `false`).
+pub fn has_block_cycles(cycles: BlockCycles) -> bool {
+    for i in 0..cycles.on_cycle.len() {
+        if cycles.on_cycle.get(i) { return true }
+    }
+    false
+}
+
 /// Whether `term` has any in-bounds target `<= b` when block IDs are dense `0..nb`.
 priv fn term_has_identity_backedge(term: BirTerminator, b: u64, nb: u64) -> bool {
     match term {
