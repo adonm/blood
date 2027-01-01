@@ -34,10 +34,23 @@ priv fn emit_lane_load(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: La
     }
     emit_ir3(mut out, fe, "  %~0_v_~n = load ~1, ptr %~0_p_~n, align ~2\n", n, pfx, ctx.vt, al_s)
     if is_raw && ctx.parts.bool_lane {
-        let bt = lane_ty_text("<", ">", "i1", ctx.parts.width)
-        emit_ir1(mut out, fe, "  %lld_b_~n = icmp ne ~0 %lld_v_~n, zeroinitializer\n", n, ctx.vt)
-        emit_ir2(mut out, fe, "  %lld_z_~n = zext ~0 %lld_b_~n to ~1\n", n, bt, ctx.vt)
-        bind_lane_vec(mut out, fe, d, ctx.vt, "%lld_z_$n", 1)
+        if ctx.c.target is LlvmTarget.XtensaEsp32s3 {
+            let acc = "poison"
+            for li in 0..ctx.w {
+                let k = "${n}_${li}"
+                inst_push(mut out, fe, "  %lld_e_${k} = extractelement ${ctx.vt} %lld_v_${n}, i32 ${li}")
+                inst_push(mut out, fe, "  %lld_c_${k} = icmp ne i8 %lld_e_${k}, 0")
+                inst_push(mut out, fe, "  %lld_z_${k} = zext i1 %lld_c_${k} to i8")
+                inst_push(mut out, fe, "  %lld_a_${k} = insertelement ${ctx.vt} ${acc}, i8 %lld_z_${k}, i32 ${li}")
+                acc = "%lld_a_${k}"
+            }
+            bind_lane_vec(mut out, fe, d, ctx.vt, acc, 1)
+        } else {
+            let bt = lane_ty_text("<", ">", "i1", ctx.parts.width)
+            emit_ir1(mut out, fe, "  %lld_b_~n = icmp ne ~0 %lld_v_~n, zeroinitializer\n", n, ctx.vt)
+            emit_ir2(mut out, fe, "  %lld_z_~n = zext ~0 %lld_b_~n to ~1\n", n, bt, ctx.vt)
+            bind_lane_vec(mut out, fe, d, ctx.vt, "%lld_z_$n", 1)
+        }
     } else {
         bind_lane_vec(mut out, fe, d, ctx.vt, "%${pfx}_v_$n", ctx.al)
     }
@@ -170,6 +183,21 @@ priv fn emit_lane_select(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: O
     let mv = load_lane_value(mut out, mut fe, ctx.c.f, args[0], "<${ctx.w} x i8>", 1)
     let tv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
     let fv = load_lane_value(mut out, mut fe, ctx.c.f, args[2], ctx.vt, ctx.al)
+    if ctx.c.target is LlvmTarget.XtensaEsp32s3 {
+        let acc = "poison"
+        for li in 0..ctx.w {
+            let k = "${n}_${li}"
+            inst_push(mut out, fe, "  %lsel_mb_${k} = extractelement <${ctx.w} x i8> ${mv}, i32 ${li}")
+            inst_push(mut out, fe, "  %lsel_mc_${k} = trunc i8 %lsel_mb_${k} to i1")
+            inst_push(mut out, fe, "  %lsel_te_${k} = extractelement ${ctx.vt} ${tv}, i32 ${li}")
+            inst_push(mut out, fe, "  %lsel_fe_${k} = extractelement ${ctx.vt} ${fv}, i32 ${li}")
+            inst_push(mut out, fe, "  %lsel_re_${k} = select i1 %lsel_mc_${k}, ${ctx.t} %lsel_te_${k}, ${ctx.t} %lsel_fe_${k}")
+            inst_push(mut out, fe, "  %lsel_a_${k} = insertelement ${ctx.vt} ${acc}, ${ctx.t} %lsel_re_${k}, i32 ${li}")
+            acc = "%lsel_a_${k}"
+        }
+        bind_lane_vec(mut out, fe, d, ctx.vt, acc, ctx.al)
+        return
+    }
     let bt = "<${ctx.w} x i1>"
     emit_ir2(mut out, fe, "  %lsel_m_~n = trunc <~0 x i8> ~1 to ", n, "${ctx.w}", mv)
     out.push(bt); push_inst_end(mut out, fe)
@@ -204,6 +232,19 @@ priv fn emit_lane_alignr(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: O
             let pv = load_lane_value(mut out, mut fe, ctx.c.f, args[0], ctx.vt, ctx.al)
             let cv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
             let n = fresh_tmp(mut fe)
+            if ctx.c.target is LlvmTarget.XtensaEsp32s3 {
+                let acc = "poison"
+                for li in 0..ctx.w {
+                    let k = "${n}_${li}"
+                    let pos = kv + li
+                    let (source, index) = if pos < ctx.w { (pv.clone(), pos) } else { (cv.clone(), pos - ctx.w) }
+                    inst_push(mut out, fe, "  %lar_e_${k} = extractelement ${ctx.vt} ${source}, i32 ${index}")
+                    inst_push(mut out, fe, "  %lar_a_${k} = insertelement ${ctx.vt} ${acc}, ${ctx.t} %lar_e_${k}, i32 ${li}")
+                    acc = "%lar_a_${k}"
+                }
+                bind_lane_vec(mut out, fe, d, ctx.vt, acc, ctx.al)
+                return
+            }
             let mask = lane_range_mask(kv, ctx.w)
             emit_ir4(mut out, fe, "  %lar_v_~n = shufflevector ~0 ~1, ~0 ~2, <~3 x i32> ", n, ctx.vt, pv, cv, "${ctx.w}")
             out.push(mask); push_inst_end(mut out, fe)
@@ -393,6 +434,22 @@ priv fn emit_lane_sat(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: Lan
     let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
     let sp = if is_signed_int(ctx.parts.scalar) { "s" } else { "u" }
     let op_n = if kind is LaneOpKind.SatAdd { "add" } else { "sub" }
+    if ctx.c.target is LlvmTarget.XtensaEsp32s3 {
+        // esp-clang 20's Xtensa DAGTypeLegalizer segfaults in SplitVectorResult on wide vector
+        // saturating intrinsics (e.g. @llvm.usub.sat.v32i8 in validate_utf8); scalarize per lane.
+        let intr = "@llvm.${sp}${op_n}.sat.${ctx.t}"
+        let acc = "poison"
+        for li in 0..ctx.w {
+            let k = "${n}_${li}"
+            inst_push(mut out, fe, "  %lsat_a_${k} = extractelement ${ctx.vt} ${av}, i32 ${li}")
+            inst_push(mut out, fe, "  %lsat_b_${k} = extractelement ${ctx.vt} ${bv}, i32 ${li}")
+            inst_push(mut out, fe, "  %lsat_r_${k} = call ${ctx.t} ${intr}(${ctx.t} %lsat_a_${k}, ${ctx.t} %lsat_b_${k})")
+            inst_push(mut out, fe, "  %lsat_v_${k} = insertelement ${ctx.vt} ${acc}, ${ctx.t} %lsat_r_${k}, i32 ${li}")
+            acc = "%lsat_v_${k}"
+        }
+        bind_lane_vec(mut out, fe, d, ctx.vt, acc, ctx.al)
+        return
+    }
     emit_ir4(mut out, fe, "  %lsat_~n = call ~0 @llvm.~1.sat.v~2(~0 ~3", n, ctx.vt, "${sp}${op_n}", "${ctx.w}${ctx.t}", av)
     emit_ir2(mut out, fe, ", ~0 ~1)\n", n, ctx.vt, bv)
     bind_lane_vec(mut out, fe, d, ctx.vt, "%lsat_$n", ctx.al)
@@ -1167,6 +1224,33 @@ priv fn emit_lane_swizzle(mut out: str, mut fe: FnEmitter, f: BirFunction, isa: 
     let w = parts.width.to_u64()
     let vt = "<$w x i8>"
     let al = if parts.align > 0 { parts.align } else { 1 }
+    if fe.target is LlvmTarget.XtensaEsp32s3 {
+        let n = fresh_tmp(mut fe)
+        let tv = load_lane_value(mut out, mut fe, f, tbl_r, vt, al)
+        let iv = load_lane_value(mut out, mut fe, f, idx_r, vt, al)
+        let lanes = std.num.min(w, 16u64)
+        // Use the generic path's fixed lane sweep with scalar predicates and extracts.
+        let acc = "poison"
+        for i in 0..w {
+            let k = "${n}_${i}"
+            let base = i & ~15u64
+            inst_push(mut out, fe, "  %sw_idx_${k} = extractelement ${vt} ${iv}, i32 ${i}")
+            let value = "0"
+            for j in 0..lanes {
+                let part = "${k}_${j}"
+                inst_push(mut out, fe, "  %sw_l_${part} = extractelement ${vt} ${tv}, i32 ${base + j}")
+                inst_push(mut out, fe, "  %sw_c_${part} = icmp eq i8 %sw_idx_${k}, ${j}")
+                inst_push(mut out, fe, "  %sw_m_${part} = sext i1 %sw_c_${part} to i8")
+                inst_push(mut out, fe, "  %sw_p_${part} = and i8 %sw_l_${part}, %sw_m_${part}")
+                inst_push(mut out, fe, "  %sw_v_${part} = or i8 ${value}, %sw_p_${part}")
+                value = "%sw_v_${part}"
+            }
+            inst_push(mut out, fe, "  %sw_a_${k} = insertelement ${vt} ${acc}, i8 ${value}, i32 ${i}")
+            acc = "%sw_a_${k}"
+        }
+        bind_lane_vec(mut out, fe, dst, vt, acc, al)
+        return
+    }
     if isa is SimdIsa.Generic || w < 16u64 {
         // Constant-time, register-only 16-way lane sweep (no index-dependent stack loads, so
         // callers such as pkg/tls GHASH stay free of data-dependent memory addresses under
@@ -1329,8 +1413,13 @@ priv fn push_lane_op_decls(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotpr
         LaneOpKind.SatAdd | LaneOpKind.SatSub => {
             let sp = if is_signed_int(parts.scalar) { "s" } else { "u" }
             let op_n = if kind is LaneOpKind.SatAdd { "add" } else { "sub" }
-            let name = "llvm.${sp}${op_n}.sat.v${w}${t}"
-            set.push(c_decl(name, "declare $vt @$name($vt, $vt) nounwind readnone"))
+            if target is LlvmTarget.XtensaEsp32s3 {
+                let name = "llvm.${sp}${op_n}.sat.${t}"
+                set.push(c_decl(name, "declare $t @$name($t, $t) nounwind readnone"))
+            } else {
+                let name = "llvm.${sp}${op_n}.sat.v${w}${t}"
+                set.push(c_decl(name, "declare $vt @$name($vt, $vt) nounwind readnone"))
+            }
         }
         LaneOpKind.ReduceAdd => if !parts.float {
             let name = "llvm.vector.reduce.add.v${w}${t}"

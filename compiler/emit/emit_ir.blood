@@ -278,8 +278,10 @@ pub fn emit_cc_digest_portable(cc_path: str, target: str, purpose: blood.drive_c
         _ => ?
     }
     let resolved = cc_cpu_override_for(cpu_cc, norm)
-    let flags = cc_target_flags_for_kind_resolved(purpose, norm, resolved, blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, blood.drive_core.LinkKind.Executable, false)
-    emit_cc_digest_from_identity(cc_path, CcIdentity { version, target: norm, flags, trust })
+    let espidf = cc_target_resolved(norm) is .Some(pt) && pt.is_espidf()
+    let xtensa_literals = espidf && cc_probe_xtensa_text_section_literals(cpu_cc)
+    let flags = cc_target_flags_for_kind_resolved(purpose, norm, resolved, blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, blood.drive_core.LinkKind.Executable, false, xtensa_literals)
+    emit_cc_digest_from_identity(cc_path, CcIdentity { version, target: norm, flags, trust, xtensa_text_section_literals: xtensa_literals })
 }
 
 /// Every unit the closed `prog` emits for `entry` (plus any package native C sources in `link`),

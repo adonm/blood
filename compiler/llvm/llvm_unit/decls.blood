@@ -282,6 +282,11 @@ pub fn base_unit_c_decls_for(target: LlvmTarget) -> Vec<EmitRow> {
         BASE_DECL_MALLOC_B64
     }
     out.push(EmitRow { kind: row_kind, key: "@malloc", text: malloc_decl })
+    if target is LlvmTarget.XtensaEsp32s3 {
+        out.push(EmitRow {
+            kind: row_kind, key: "@memalign", text: "declare noalias ptr @memalign(i32, i32) nounwind\n",
+        })
+    }
     out.push(EmitRow {
         kind: row_kind, key: "@llvm.threadlocal.address.p0", text: BASE_DECL_TLS_ADDR,
     })
@@ -696,10 +701,11 @@ priv fn push_blame_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMem
 priv fn format_unit_attr_row(group: u16, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, sanitizer: Sanitizer, extra_attrs: str) -> EmitRow {
     let eff_unwind: UnitUnwind = if locate_line_tables(mode) && unwind is UnitUnwind.None { UnitUnwind.Tables } else { unwind }
     let san: str = match sanitizer.ir_attr() { .Some(attr) => " ${attr}", .None => "" }
-    let fp: str = if mode is LocateMode.Profile || sanitizer.requires_frame_pointer() { "all" } else { "non-leaf" }
+    let fp: str = if target is LlvmTarget.XtensaEsp32s3 { "none" } else if mode is LocateMode.Profile || sanitizer.requires_frame_pointer() { "all" } else { "non-leaf" }
+    let no_realign: str = if target is LlvmTarget.XtensaEsp32s3 { " \"no-realign-stack\"" } else { "" }
     let probe = unit_stack_probe_attrs(target)
     let suffix = target_cpu_attr_suffix(target_attrs)
-    EmitRow { kind: RowKind.Named, key: "attributes #${group}", text: "attributes #${group} = { ${unit_unwind_words(eff_unwind)}${san} \"frame-pointer\"=\"${fp}\" ${UNIT_ATTR_FP_MATH}${probe}${suffix}${extra_attrs} }\n" }
+    EmitRow { kind: RowKind.Named, key: "attributes #${group}", text: "attributes #${group} = { ${unit_unwind_words(eff_unwind)}${san} \"frame-pointer\"=\"${fp}\"${no_realign} ${UNIT_ATTR_FP_MATH}${probe}${suffix}${extra_attrs} }\n" }
 }
 
 priv fn push_unit_attr_rows(mut rows: Vec<EmitRow>, unwind: UnitUnwind, target: LlvmTarget, mode: LocateMode, target_attrs: TargetCpuAttrs, sanitizer: Sanitizer) {

@@ -48,6 +48,79 @@ test "a cross-target C compile drops the host identity's CPU and target flags" {
     assert !plan.c_flags.contains("-march=x86-64-v3")
 }
 
+test "ESP-IDF release flags emulate TLS, use -O3, and stay non-PIC" {
+    let target = "xtensa-esp-unknown-elf"
+    let esp = cc_identity_probed("clang", target, blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Full)
+    assert esp.flags.contains("-femulated-tls")
+    assert esp.flags.contains("-O3") && !esp.flags.contains("-Os") && esp.flags.contains("-mcpu=esp32s3")
+    assert esp.flags.contains("-fno-vectorize") && esp.flags.contains("-fno-slp-vectorize")
+    let bool_flag = for i in 0..esp.flags.len() {
+        if i + 3u64 < esp.flags.len() && esp.flags[i] == "-Xclang" && esp.flags[i + 1u64] == "-target-feature" && esp.flags[i + 2u64] == "-Xclang" && esp.flags[i + 3u64] == "-bool" { break true }
+    } else { false }
+    assert bool_flag
+    assert !esp.flags.contains("-fPIC") && !esp.flags.contains("-flto=thin") && !esp.flags.contains("-flto=full") && !esp.flags.contains("-faddrsig")
+    let x64 = cc_identity_probed("clang", "x86_64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Off)
+    assert !x64.flags.contains("-femulated-tls") && x64.flags.contains("-fPIC")
+    assert !cc_identity_for_target(esp, blood.drive_core.LINUX_X64).flags.contains("-femulated-tls")
+    provide { std.os.Libc } {
+        assert !dev_build_in_process_for(target)
+        assert !test_build_in_process_for(target)
+        assert !release_build_in_process_with(target, .Off, .Off)
+    }
+}
+
+test "Xtensa text-section-literals capability probe fails closed on missing compilers" {
+    provide { std.os.Libc } {
+        assert !cc_probe_xtensa_text_section_literals("")
+        assert !cc_probe_xtensa_text_section_literals("/nonexistent/blood-xtensa-probe")
+    }
+}
+
+test "Xtensa literal pools follow the probed compiler capability" {
+    let target = "xtensa-esp-unknown-elf"
+    let plain = cc_identity_probed("Espressif clang version 19.1.2 (esp-19.1.2_20250312)", target, blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Off)
+    assert !plain.flags.contains("-mtext-section-literals") && !plain.xtensa_text_section_literals
+    let capable = cc_identity_probed_with_literals("Espressif clang version 20.1.1 (esp-20.1.1_20250829)", target, blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Off, true)
+    assert capable.flags.contains("-mtext-section-literals") && capable.xtensa_text_section_literals
+    let host = cc_identity_probed_with_literals("clang version 20.1.1", "x86_64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release, "", blood.drive_core.LtoMode.Off, true)
+    assert host.xtensa_text_section_literals && !host.flags.contains("-mtext-section-literals")
+    assert cc_identity_for_target(host, blood.drive_core.XTENSA_ESP32S3).flags.contains("-mtext-section-literals")
+    assert !cc_identity_for_target(capable, blood.drive_core.LINUX_X64).flags.contains("-mtext-section-literals")
+    provide { std.os.Libc } {
+        let rel = blood.drive_core.EmitPurpose.Release
+        let lto = blood.drive_core.LtoMode.Off
+        let pgo = blood.drive_core.PgoMode.Off
+        assert cc_target_flags_for_kind_with_version(rel, target, "", lto, pgo, blood.drive_core.LinkKind.Executable, "clang version 20.1.1", true).contains("-mtext-section-literals")
+        assert !cc_target_flags_for_kind_with_version(rel, target, "", lto, pgo, blood.drive_core.LinkKind.Executable, "clang version 20.1.1", false).contains("-mtext-section-literals")
+    }
+}
+
+test "Xtensa structured alloca emission aligns over-16-byte entry cells" {
+    let esp = ""
+    compiler.push_alloca_ir(mut esp, compiler.LlvmTarget.XtensaEsp32s3, "%slot", "%S_1", 64u64)
+    assert esp == "  %slot.room = alloca { %S_1, [64 x i8] }, align 16\n  %slot.at = ptrtoint ptr %slot.room to i32\n  %slot.up = add i32 %slot.at, 63\n  %slot.lo = and i32 %slot.up, -64\n  %slot = inttoptr i32 %slot.lo to ptr\n"
+    let plain = ""
+    compiler.push_alloca_ir(mut plain, compiler.LlvmTarget.X86_64Linux, "%slot", "%S_1", 64u64)
+    assert plain == "  %slot = alloca %S_1, align 64\n"
+    let small = ""
+    compiler.push_alloca_ir(mut small, compiler.LlvmTarget.XtensaEsp32s3, "%slot", "i64", 16u64)
+    assert small == "  %slot = alloca i64, align 16\n"
+}
+
+test "a stack variable aligned past Xtensa's stack is placed inside a larger one" {
+    let kept = "  %a = alloca i64, align 8\n  %b = alloca [2 x i64], align 16, !dbg !4\n"
+    assert emit_ir_xtensa_stack(kept) == kept
+    let got = emit_ir_xtensa_stack("entry:\n$kept  %slot_2 = alloca %S_1, align 64, !dbg !7\n  ret void\n")
+    assert got == "entry:\n$kept  %slot_2.room = alloca { %S_1, [64 x i8] }, align 16\n  %slot_2.at = ptrtoint ptr %slot_2.room to i32\n  %slot_2.up = add i32 %slot_2.at, 63\n  %slot_2.lo = and i32 %slot_2.up, -64\n  %slot_2 = inttoptr i32 %slot_2.lo to ptr\n  ret void\n"
+}
+
+test "no Xtensa function trusts a stack alignment its frame does not give" {
+    let got = emit_ir_xtensa_stack("attributes #0 = { nounwind \"frame-pointer\"=\"none\" }\nattributes #1 = { cold }\n")
+    assert got == "attributes #0 = { nounwind \"frame-pointer\"=\"none\" \"no-realign-stack\" }\nattributes #1 = { cold }\n"
+    // Idempotent when already present.
+    assert emit_ir_xtensa_stack(got) == got
+}
+
 /// A Release ThinLTO link reads the identity as it compiles for the plan's target: an x86-64
 /// identity linking an AArch64 plan never hands the LTO backend `-mcpu=x86-64-v3`, and its
 /// ThinLTO cache is keyed by the retargeted identity, not the host one.
@@ -941,7 +1014,7 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
 
 /// Compilation-dir flags apply to every resolved target; UCRT is Windows' own and the zeroed
 /// timestamp flag follows COFF.
-test "cc_identity_flags gives compilation-dir flags to all targets, UCRT to Windows, timestamp flag to COFF and -fPIC to ELF" {
+test "cc_identity_flags gives compilation-dir flags to all targets, UCRT to Windows, timestamp flag to COFF and -fPIC to hosted ELF" {
     for p in compiler.TARGET_PROFILES {
         let purposes: [blood.drive_core.EmitPurpose; 3] = [.Dev, .Test, .Release]
         for purpose in purposes {
@@ -949,7 +1022,7 @@ test "cc_identity_flags gives compilation-dir flags to all targets, UCRT to Wind
             assert flags.contains(WINDOWS_UCRT_FLAG) == p.is_windows()
             for rf in REPRO_COMP_DIR_FLAGS { assert flags.contains(rf) }
             assert flags.contains(COFF_ZERO_TIMESTAMP_FLAG) == p.is_coff()
-            assert flags.contains("-fPIC") == (p.obj_format is .Elf)
+            assert flags.contains("-fPIC") == (p.obj_format is .Elf && !(p.os is .EspIdf))
             if p.is_windows() {
                 let k = TARGET_NATIVE_FORWARD_FLAGS.len()
                 let n = flags.len()
@@ -2436,7 +2509,7 @@ test "Windows COFF flag keys compiler identity, keeps backing eligible, and zero
             match blood.drive_core.physical_host_target().arch() {
                 .X86_64 => ("x86_64-pc-windows-msvc", 0x64, 0x86)
                 .Aarch64 => ("aarch64-pc-windows-msvc", 0x64, 0xaa)
-                .Wasm32 => return
+                .Wasm32 | .Xtensa => return
             }
         let cc_path = blood.drive_core.cc_program()
         if !blood.drive_core.link_cc_is_clang(cc_path) { return }
@@ -3000,6 +3073,7 @@ test "link_spec_for_identity preserves -mtls-dialect=gnu2 through cc_identity_fr
             blood.drive_core.PgoMode.Off,
             cd,
             "clang version 21.1.0",
+            false,
         )
     }
     let flags_off = provide { std.os.Libc } {
@@ -3011,6 +3085,7 @@ test "link_spec_for_identity preserves -mtls-dialect=gnu2 through cc_identity_fr
             blood.drive_core.PgoMode.Off,
             cd,
             "clang version 18.1.8",
+            false,
         )
     }
     let cc_on = cc_identity_from_digest(CcDigestInfo {
@@ -4765,13 +4840,13 @@ test "MACOSX_DEPLOYMENT_TARGET parser validates format, bounds, whitespace, and 
 
 test "MACOSX_DEPLOYMENT_TARGET flows to libLLVM, emit-ir, link argv, and cache keys" {
     let rel = blood.drive_core.EmitPurpose.Release
-    let f_def = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", ResolvedCpu.Override { value: "" }, blood.drive_core.LtoMode.Thin, "")
-    let f_15 = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", ResolvedCpu.Override { value: "" }, blood.drive_core.LtoMode.Thin, "15.0.0")
+    let f_def = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", ResolvedCpu.Override { value: "" }, blood.drive_core.LtoMode.Thin, "", false)
+    let f_15 = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", ResolvedCpu.Override { value: "" }, blood.drive_core.LtoMode.Thin, "15.0.0", false)
     let no_cpu = ResolvedCpu.Override { value: "" }
     let thin = blood.drive_core.LtoMode.Thin
-    let f_14a = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", no_cpu, thin, "14.4")
-    let f_14b = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", no_cpu, thin, "14.4.0")
-    let f_1421 = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", no_cpu, thin, "14.5.1")
+    let f_14a = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", no_cpu, thin, "14.4", false)
+    let f_14b = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", no_cpu, thin, "14.4.0", false)
+    let f_1421 = cc_identity_flags_resolved_with(rel, "arm64-apple-darwin", no_cpu, thin, "14.5.1", false)
     assert cc_flags_eq(f_def.clone(), f_15)
     assert cc_flags_eq(f_14a.clone(), f_14b)
     assert f_1421[f_1421.len() - 1] == "--target=arm64-apple-macosx14.5.1"

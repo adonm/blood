@@ -18,7 +18,7 @@ pub fn buf_handle_load(mut out: str, fe: FnEmitter, tag: str, p: str) -> (str, s
     if fe.ptr_width is PtrWidth.B32 {
         // `{ ptr, i64, i64 }` is padded on B32, so LLVM skips unpacking an aggregate load and
         // cannot CSE `len` with scalar `BufLen` loads; emit scalar field loads with no `!range`.
-        return buf_handle_load_ranged(mut out, fe, tag, p, .None, true)
+        return buf_handle_load_ranged(mut out, fe, tag, p, BufLenLoadSpec { load: .Full, non_empty: false }, true)
     }
     let ty = handle_ty()
     inst_ir3(mut out, fe, "  %~0_hv = load ~1, ptr ~2, align 8", tag, ty, p)
@@ -78,6 +78,9 @@ priv fn buf_place_is_non_empty(c: FnCtx, m: BirModule, memo: EmitMemo, place: Bi
 /// `@llvm.assume` before `ArgumentPromotion` drops `!range`, leaving dead `len == 0` bounds traps.
 /// Leaving `len != 0` in `@llvm.assume` keeps the exact same UB condition as `[1, CAP_LIMIT)` +
 /// `!noundef` at the executing block, without hoisting it onto untaken paths.
+///
+/// On the ESP32 chips the elements themselves bound the length: each takes a byte or more, so it is
+/// below `2^32` ([[compiler.B32LenRange]]) and can be loaded as a single word.
 @derive(Copy, Eq)
 priv enum BufLenRange {
     /// Uninitialized, `Maybe`, union-projected, non-`Buf`, or raw `buf_handle_load`.
@@ -88,6 +91,12 @@ priv enum BufLenRange {
     NonEmpty,
 }
 
+@derive(Copy)
+priv struct BufLenLoadSpec {
+    priv load: LenLoad,
+    priv non_empty: bool,
+}
+
 priv fn buf_len_range(c: FnCtx, fe: FnEmitter, m: BirModule, memo: EmitMemo, place: BirPlace, raw_ty: u32, ty: u32) -> BufLenRange {
     let root = place.root.to_u64()
     if root >= fe.states.len() || !(fe.states[root] is SlotState.Init) { return .None }
@@ -96,20 +105,29 @@ priv fn buf_len_range(c: FnCtx, fe: FnEmitter, m: BirModule, memo: EmitMemo, pla
     if buf_place_is_non_empty(c, m, memo, place, raw_ty) { .NonEmpty } else { .Bounded }
 }
 
-priv fn emit_buf_len_load(mut out: str, fe: FnEmitter, p: str, range: BufLenRange, dst: str, lp: str) {
-    let rmd: str = if range is .None { "" } else { ", !range !{i64 0, i64 ${CAP_LIMIT}}, !noundef !{}" }
+priv fn buf_len_load(c: FnCtx, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, place: BirPlace, raw_ty: u32, ty: u32) -> BufLenLoadSpec {
+    let range = buf_len_range(c, fe, m, memo, place, raw_ty, ty)
+    if range is .None { return BufLenLoadSpec { load: .Full, non_empty: false } }
+    let non_empty = range is .NonEmpty
+    if b32_len_load(fe.target) is LenLoad.LowWord && b32_len_range_for(m, mut memo.abi, ty) is B32LenRange.Under2Pow32 {
+        return BufLenLoadSpec { load: .LowWord { lo: 0, noundef: true }, non_empty }
+    }
+    BufLenLoadSpec { load: .Range { lo: 0, limit: CAP_LIMIT, noundef: true }, non_empty }
+}
+
+priv fn emit_buf_len_load(mut out: str, fe: FnEmitter, p: str, spec: BufLenLoadSpec, dst: str, lp: str) {
     inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", lp, handle_ty(), p)
-    inst_ir3(mut out, fe, "  ~0 = load i64, ptr ~1, align 8~2", dst, lp, rmd)
-    if range is .NonEmpty {
+    push_len_load(mut out, fe, dst, lp, spec.load)
+    if spec.non_empty {
         inst_ir1(mut out, fe, "  ~0.nz = icmp ne i64 ~0, 0", dst)
         inst_ir1(mut out, fe, "  call void @llvm.assume(i1 ~0.nz)", dst)
     }
 }
 
-priv fn buf_handle_load_ranged(mut out: str, fe: FnEmitter, tag: str, p: str, range: BufLenRange, need_cap: bool) -> (str, str, str) {
+priv fn buf_handle_load_ranged(mut out: str, fe: FnEmitter, tag: str, p: str, spec: BufLenLoadSpec, need_cap: bool) -> (str, str, str) {
     let ty = handle_ty()
     inst_ir2(mut out, fe, "  %~0_h = load ptr, ptr ~1, align 8", tag, p)
-    emit_buf_len_load(mut out, fe, p, range, "%${tag}_l", "%${tag}_lp")
+    emit_buf_len_load(mut out, fe, p, spec, "%${tag}_l", "%${tag}_lp")
     let cap: str = if need_cap {
         inst_ir3(mut out, fe, "  %~0_cp = getelementptr inbounds ~1, ptr ~2, i64 0, i32 2", tag, ty, p)
         inst_ir1(mut out, fe, "  %~0_c = load i64, ptr %~0_cp, align 8", tag)
@@ -261,8 +279,8 @@ pub fn push_buf_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
                 let (raw_p, raw_ty): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
                 let (p, bty): (str, u32) = deref_thin_view_ptr(mut out, mut fe, m, move raw_p, raw_ty)
                 let d = reg_ssa(fe, dst)
-                let range = buf_len_range(c, fe, m, memo, place, raw_ty, bty)
-                emit_buf_len_load(mut out, fe, p, range, d, "${d}.lp")
+                let spec = buf_len_load(c, fe, m, mut memo, place, raw_ty, bty)
+                emit_buf_len_load(mut out, fe, p, spec, d, "${d}.lp")
             }
             BirBufRead.Const { def, fields } => { let l = memo_const_buf_len(m, memo, def, fields)?; inst_ir2(mut out, fe, "  ~0 = add i64 0, ~1", reg_ssa(fe, dst), ir_id("", l)) }
         }
@@ -276,7 +294,7 @@ pub fn push_buf_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
             let (sym, site): (str, str) = if owned { ("", "") } else { buf_cow_at(mut fe, c, m, mut memo, ty)? }
             let n = fresh_tmp(mut fe)
             let nid = ir_id("", n)
-            let (ptr, len, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bs$n", p, buf_len_range(c, fe, m, memo, place, ty, ty), !owned)
+            let (ptr, len, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bs$n", p, buf_len_load(c, fe, m, mut memo, place, ty, ty), !owned)
             if !(bounds is Bounds.Proved) {
                 inst_ir3(mut out, fe, "  %bsoob_~0 = icmp uge i64 ~1, ~2", nid, idx, len)
                 inst_ir1(mut out, fe, "  br i1 %bsoob_~0, label %bs_trap_~0, label %bs_inb_~0~T", nid)
@@ -345,7 +363,7 @@ pub fn push_buf_get(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
             let direct_buf = raw_ty.to_u64() < m.types.len() && m.types[raw_ty.to_u64()] is BirTypeNode.Buf
             take_owned = take_owns && direct_buf && buf_is_non_static(fe, c, place)
             let need_cap = take_owns && !take_owned
-            let (bh, bl, bc): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bg$n", p, buf_len_range(c, fe, m, memo, place, raw_ty, bty), need_cap)
+            let (bh, bl, bc): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bg$n", p, buf_len_load(c, fe, m, mut memo, place, raw_ty, bty), need_cap)
             if buf_stack_handle(c, fe, m, place, raw_ty, BufHandleAccess.Read) { stack_slot = p }
             (bh, if bounds is Bounds.Proved { "" } else { bl }, bc)
         }
@@ -400,7 +418,7 @@ pub fn push_buf_slice(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
         return
     }
     let need_cap = writable && !buf_never_static(c, place)
-    let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bsl$n", p, buf_len_range(c, fe, m, memo, place, raw_ty, ty), need_cap)
+    let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bsl$n", p, buf_len_load(c, fe, m, mut memo, place, raw_ty, ty), need_cap)
     emit_buf_slice_bounds(mut out, mut fe, n, bounds, lo, hi, l)
     // Every `buf<T>` with `len > 0` carries a non-null `data` pointer, including ZSTs: empty
     // buffers store `{ null, 0, 0 }`, heap allocators add `BUF_GUARD_BYTES` and trap on null,
@@ -499,7 +517,7 @@ priv fn push_buf_reserve_mode(
     let et = body_reg_ty(c, elem)
     let elem_ptr: str = if dst_ptr.len() > 0u64 { dst_ptr.clone() } else { "%bpwep_$n" }
     if nofull {
-        let (h, l, _cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bp$n", p, buf_len_range(c, fe, m, memo, place, bty, bty), false)
+        let (h, l, _cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bp$n", p, buf_len_load(c, fe, m, mut memo, place, bty, bty), false)
         let ty = mem_ty(m, mut memo, et)
         let nid = ir_id("", n)
         if buf_stack_handle(c, fe, m, place, bty, BufHandleAccess.Write) { assume_buf_separate_storage(mut out, fe, h, p) }
@@ -509,6 +527,7 @@ priv fn push_buf_reserve_mode(
     }
     let esa = type_size_align(m, mut memo.abi, et)
     let size = esa.size
+
     let site = rt_site(mut out, mut fe)
     let (grow_sym, wide) = buf_rt_symbol(m, memo, "std.rt.buf_grow_val", size, esa.align)?
     let align_kind: BufGrowAlign = if wide.len() > 0u64 { .Explicit } else { .Plain }
@@ -586,7 +605,7 @@ priv fn push_buf_push_within_cap(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
     let (p, bty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
     let n = fresh_tmp(mut fe)
     let nid = ir_id("", n)
-    let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bwp$n", p, buf_len_range(c, fe, m, memo, place, bty, bty), true)
+    let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bwp$n", p, buf_len_load(c, fe, m, mut memo, place, bty, bty), true)
     inst_ir3(mut out, fe, "  %bwpfull_~0 = icmp uge i64 ~1, ~2", nid, l, cap)
     inst_ir1(mut out, fe, "  br i1 %bwpfull_~0, label %bwp_err_~0, label %bwp_ok_~0~T", nid)
     let dst_cell = reg_cell(fe, dst)

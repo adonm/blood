@@ -1099,6 +1099,7 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
         .Build { entry: "app.main", out: "app", target: "wasm32-unknown-unknown" },
         .Build { entry: "app.main", out: "app", target: "wasm32-wasip1" },
         .Build { entry: "app.main", out: "app", target: "aarch64-apple-ios", kind: .StaticLib },
+        .Build { entry: "app", out: "app.a", target: "xtensa-esp32s3", kind: .StaticLib },
         .Build { entry: "app", out: "app", kind: .CDylib },
         .Build { entry: "app", out: "app", kind: .StaticLib },
         .Build { entry: "app.main", out: "app", kind: .Dylib },
@@ -1149,6 +1150,7 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
     assert qv2_link_refusal(.CDylib, "x86_64-unknown-linux-gnu", Option.Some("app.h")) is Option.None
     assert qv2_link_refusal(.CDylib, "android-arm64", Option.None) is Option.None
     assert qv2_link_refusal(.StaticLib, "android-arm64", Option.None) is Option.None
+    assert qv2_link_refusal(.StaticLib, "xtensa-esp32s3", .Some("app.h")) is .None
     let bad_rule = qv2_link_refusal(.StaticLib, "linux-armv7", Option.None)
     assert bad_rule is Option.Some(why) && why.contains("unrecognized target 'linux-armv7'") && why.contains("\nsupported: ") && why.contains("linux-x64") && why.contains("android-arm64")
 }

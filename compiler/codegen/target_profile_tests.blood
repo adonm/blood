@@ -19,14 +19,21 @@ test "c_target_int_bits gives size_t the pointer width on every TARGET_PROFILES 
     }
 }
 
+test "ESP-IDF C target-sized integers are 32-bit" {
+    let target = LlvmTarget.XtensaEsp32s3
+    for kind in [CTargetIntKind.Long, CTargetIntKind.Size, CTargetIntKind.Nfds, CTargetIntKind.Off] {
+        assert c_target_int_bits(target, kind) == 32
+    }
+}
+
 /// Exercise `TargetSpec` projections under a zero-heap-allocation budget.
 @budget(max_heap_allocs: 0)
 priv fn project_target_spec_no_alloc(s: TargetSpec) -> (TargetProfile, ParsedEnv, Option<str>) {
     (s.profile(), s.env(), s.default_cpu_flag())
 }
 
-test "TargetSpec covers all 20 distinct targets with zero-alloc projections and Pack roundtrip" {
-    let specs: [TargetSpec; 20] = [
+test "TargetSpec covers all 21 distinct targets with zero-alloc projections and Pack roundtrip" {
+    let specs: [TargetSpec; 21] = [
         TargetSpec.macos(.Aarch64), TargetSpec.macos(.X86_64),
         TargetSpec.apple_app(.Ios(.Device)), TargetSpec.apple_app(.Ios(.Simulator)),
         TargetSpec.apple_app(.MacCatalyst),
@@ -38,6 +45,7 @@ test "TargetSpec covers all 20 distinct targets with zero-alloc projections and 
         TargetSpec.windows(.X86_64), TargetSpec.windows(.Aarch64),
         .Android,
         TargetSpec.wasm32(.Freestanding), TargetSpec.wasm32(.WasiP1),
+        .EspIdf,
     ]
     for i in 0..specs.len() {
         let s = specs[i]
@@ -45,6 +53,7 @@ test "TargetSpec covers all 20 distinct targets with zero-alloc projections and 
         let want_cpu: Option<str> = match p.arch {
             .X86_64 => .Some("-march=x86-64-v3"),
             .Wasm32 => .Some("-msimd128"),
+            .Xtensa => .Some("-mcpu=esp32s3"),
             .Aarch64 if p.os is .Linux => .Some("-march=armv8.2-a+dotprod+lse"),
             .Aarch64 if p.os is .Windows => .Some("-march=armv8-a+lse+crypto"),
             .Aarch64 if apple_os_runs_on_mac(p.os) => .Some("-mcpu=apple-m1"),
@@ -76,8 +85,11 @@ test "TargetSpec covers all 20 distinct targets with zero-alloc projections and 
     }
     let free = TargetSpec.wasm32(.Freestanding)
     let wasi = TargetSpec.wasm32(.WasiP1)
+    let esp = TargetSpec.EspIdf
     assert free.profile().errno == .FreestandingStub
     assert wasi.profile().errno == .WasiWeakLocation
+    assert esp.profile().errno == .NewlibErrno
     assert free.profile().errno_fn_name() == "__errno_location"
     assert wasi.profile().errno_fn_name() == "__errno_location"
+    assert esp.profile().errno_fn_name() == "__errno"
 }

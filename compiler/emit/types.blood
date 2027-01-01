@@ -18,6 +18,21 @@ pub struct CcIdentity {
     backend: CcBackend = CcBackend.Clang
     /// Whether the compiler's default configuration files were verified for caching.
     pub trust: CcTrust = CcTrust.Verified
+    /// Probed compiler capability: accepts `-mtext-section-literals` on Xtensa ESP-IDF targets
+    /// (Clang 19 rejects it with duplicate `.LCPI` labels). Kept beside `flags` so target
+    /// retargeting does not have to infer compiler behavior from its version string.
+    pub xtensa_text_section_literals: bool = false
+}
+
+/// Packed digest projection preserving the historical identity key while `CcIdentity` carries
+/// non-key capability metadata.
+@derive(bind.Pack)
+priv struct CcIdentityDigestKey {
+    version: str
+    target: str
+    flags: Vec<str>
+    backend: CcBackend
+    trust: CcTrust
 }
 
 /// How a build may use the host `.o` cache (`EmitConfig.host_cache`): `ReadOnly` reads and
@@ -674,12 +689,19 @@ pub fn cc_identity_from_digest(info: CcDigestInfo) -> CcIdentity {
         flags: info.flags.clone(),
         backend: info.backend,
         trust: info.trust,
+        xtensa_text_section_literals: info.flags.contains("-mtext-section-literals"),
     }
 }
 
 /// Digest of a `CcIdentity` (version, target, flags, backend, trust).
 pub fn cc_identity_digest(cc: CcIdentity) -> blood.Hash {
     let out: Vec<u8> = []
-    bind.Pack.pack(cc, mut out.items)
+    bind.Pack.pack(CcIdentityDigestKey {
+        version: cc.version.clone(),
+        target: cc.target.clone(),
+        flags: cc.flags.clone(),
+        backend: cc.backend,
+        trust: cc.trust,
+    }, mut out.items)
     blood.digest("blood.cc.identity.v3", out.view_of())
 }

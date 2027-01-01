@@ -588,7 +588,9 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
     let i16_par: str = if has_narrow { "i16 signext" } else { "i16" }
     let u16_par: str = if has_narrow { "i16 zeroext" } else { "i16" }
     let b_ret: str = if has_bool { "zeroext i1" } else { "i1" }
-    let in_i8_ret: str = if in_narrow { "signext i8" } else { "i8" }
+    // Xtensa GCC leaves returned `int8_t` unextended, so Blood omits `signext` on `i8` returns.
+    let blood_i8_ret: str = if has_narrow && !(p.arch is TargetArch.Xtensa) { "signext i8" } else { "i8" }
+    let in_i8_ret: str = if in_narrow && !(p.arch is TargetArch.Xtensa) { "signext i8" } else { "i8" }
     let in_i8_par: str = if in_narrow { "i8 signext" } else { "i8" }
     let in_u8_par: str = if in_narrow { "i8 zeroext" } else { "i8" }
     let in_i16_par: str = if in_narrow { "i16 signext" } else { "i16" }
@@ -641,7 +643,7 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
 
     let abi7 = for_function(m, mut e.memo.abi, f_exp_i8)
     let exp_i = emit_export_wrapper_at(m, mut e, t, f_exp_i8, abi7, "@impl_i", "u", "blood_ext_i8", StepCount.Off, [], RtMode.Program)?
-    assert exp_i.contains("ccc $i8_ret @blood_ext_i8($in_i8_par %p0)")
+    assert exp_i.contains("ccc $blood_i8_ret @blood_ext_i8($in_i8_par %p0)")
 
     // 3. extern C declaration (incoming return, outgoing parameters)
     let memo_ext = emit_memo(m)
@@ -655,7 +657,7 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
     let traps_cb = trap_table()
     let tramp = ""
     trampoline_ir(mut tramp, m, mut memo_cb, mut traps_cb, t, unit_flags(), 2, cb_spec)?
-    assert tramp.contains("define internal $i8_ret @__blood_cb_")
+    assert tramp.contains("define internal $blood_i8_ret @__blood_cb_")
     assert tramp.contains("($in_i8_par %p0, $in_u8_par %p1, $in_i16_par %p2, $in_u16_par %p3, $in_u8_par %p4, $in_u8_par %p5, ptr %p6)")
 
     // 5. Objective-C block invoke helper (@__blood_blk_invoke_*) — 64-bit targets only.
@@ -692,7 +694,10 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
     full_ir.push(tramp)
     full_ir.push(blk)
     full_ir.push(UNIT_ATTRS)
-    dt_judge(cc, triple, "c_ext_${p.spelling()}", "-O2", full_ir)?
+    // Stock LLVM/clang lacks the out-of-tree Espressif Xtensa backend for ISel judging.
+    if !(p.arch is TargetArch.Xtensa) {
+        dt_judge(cc, triple, "c_ext_${p.spelling()}", "-O2", full_ir)?
+    }
 }
 
 test "all 10 TARGET_PROFILES match clang C ABI narrow integer, enum tag, and bool extensions across exports, extern calls, callbacks, and ObjC blocks" {

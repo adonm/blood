@@ -74,6 +74,12 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
             triple: "arm64-apple-watchos10.4-simulator",
         },
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android28" },
+        TargetSpecCase {
+            target: XTENSA_ESP32S3, llvm_target: .XtensaEsp32s3,
+            arch: .Xtensa, os: .EspIdf,
+            obj_format: .Elf, env: .Elf, short: "xtensa-esp32s3",
+            triple: "xtensa-esp-unknown-elf",
+        },
     ]
 }
 
@@ -469,7 +475,7 @@ test "invalid names, bare architectures and unsupported combinations fail Target
     }
 }
 
-test "all twenty canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
+test "canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
     let a: Target = Target.parse("macos-arm64")?
     let b: Target = Target.parse("aarch64-apple-darwin")?
     assert a == b
@@ -481,7 +487,7 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 20
+    assert all.len() == 21
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
@@ -504,6 +510,9 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert target_test_same(target_test_packed(LINUX_X64_MUSL), target_test_packed(Target.parse("x86_64-linux-musl")?))
     assert target_test_same(target_test_packed(LINUX_ARM64_MUSL), target_test_packed(Target.parse("arm64-unknown-linux-musl")?))
     assert target_test_unpacked(target_test_packed(MACCATALYST_ARM64))? == MACCATALYST_ARM64
+    for alias in ["esp32s3", "xtensa-esp32s3-unknown-elf", "xtensa-esp32s3-elf"] {
+        assert Target.parse(alias)? == XTENSA_ESP32S3
+    }
 }
 
 test "parse rejects out-of-order, duplicate, overlong, and malformed-version triples" {
@@ -580,11 +589,11 @@ test "refuses x86_64 and wasm32 Apple app device, simulator and Catalyst triples
     }
 }
 
-test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty canonical targets" {
-    let arches: [str; 3] = ["aarch64", "x86_64", "wasm32"]
-    let vendors: [str; 3] = ["apple", "pc", "unknown"]
+test "cartesian arch-vendor-os-env matrix accepts only aliases of canonical targets" {
+    let arches: [str; 4] = ["aarch64", "x86_64", "wasm32", "xtensa"]
+    let vendors: [str; 4] = ["apple", "pc", "unknown", "esp"]
     let oses: [str; 9] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos"]
-    let envs: [str; 10] = ["", "gnu", "musl", "msvc", "darwin", "wasm", "simulator", "macabi", "android", "android28"]
+    let envs: [str; 11] = ["", "gnu", "musl", "msvc", "darwin", "wasm", "simulator", "macabi", "android", "android28", "elf"]
     let canonical = target_test_all_canonical()
     let accepted: u64 = 0
     let rejected: u64 = 0

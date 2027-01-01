@@ -744,7 +744,7 @@ test "Ffi.links decodes all selectors, matches targets, and enforces strict flag
     )?
     assert apple_pkg.ffi is .Some(f) && f.links.len() == 1 && f.links[0].target == .Apple
 
-    let os_words: [(str, LinkOs); 10] = [
+    let os_words: [(str, LinkOs); 11] = [
         ("linux", .Linux),
         ("macos", .MacOs),
         ("windows", .Windows),
@@ -755,6 +755,7 @@ test "Ffi.links decodes all selectors, matches targets, and enforces strict flag
         ("visionos", .VisionOs),
         ("watchos", .WatchOs),
         ("android", .Android),
+        ("espidf", .EspIdf),
     ]
     for (word, want_os) in os_words {
         let src = "Package { name: \"x\", ffi: Ffi { links: [Link { target: \"$word\" }] } }\n"
@@ -768,7 +769,7 @@ test "Ffi.links decodes all selectors, matches targets, and enforces strict flag
     }
     all_targets.push(LINUX_X64_MUSL)
     all_targets.push(LINUX_ARM64_MUSL)
-    assert all_targets.len() == 20
+    assert all_targets.len() == 21
     let apple_os_kinds = Set.new<compiler.TargetOsKind>()
     for t in all_targets {
         let name = native_archive_target_name(t)

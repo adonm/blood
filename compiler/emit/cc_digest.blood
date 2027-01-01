@@ -56,7 +56,8 @@ priv fn cc_identity_for_compile(info: CcDigestInfo) -> CcIdentity needs { std.os
 /// is pinned; non-Linux hosts, Android, Linux musl x86_64 `--cdylib`, and missing libraries stay
 /// on clang). Automatic Linux `wasm32` Dev/Test selection also falls back to clang before cache
 /// lookup when the located `libLLVM` lacks host or `WebAssembly` initializers in its ELF64
-/// `DT_GNU_HASH` exports (probed without `dlopen`). Every knob uses [[std.sys.env_knob]].
+/// `DT_GNU_HASH` exports (probed without `dlopen`). ESP-IDF always uses esp-clang to apply its
+/// Xtensa-specific TLS and target feature flags. Every knob uses [[std.sys.env_knob]].
 pub fn emit_cc_digest(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
     emit_cc_digest_for(cc_path, target, purpose, blood.drive_core.LinkKind.Executable)?
 }
@@ -103,7 +104,7 @@ priv enum InProcessMode { Off, Auto, Explicit }
 /// (such as `"DEV_CC"` or `"TEST_CC"`).
 priv fn build_in_process_for(target: str, knob_suffix: str) -> InProcessMode needs { std.os.Libc } {
     let .Some(pt) = cc_target_resolved(target) else { return .Off }
-    if std.os.windows() || pt.is_coff() || pt.is_android() { return .Off }
+    if std.os.windows() || pt.is_coff() || pt.is_android() || pt.is_espidf() { return .Off }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
     if knob == "libllvm" { return .Explicit }
     if !std.os.linux() || blood.drive_core.env_text("BLOOD_CC") != "" { return .Off }
@@ -137,9 +138,10 @@ priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode
     let .Some(pt) = cc_target_resolved(target) else { return false }
     // COFF targets link through lld-link and this path is unmeasured there: keep clang.
     if std.os.windows() || pt.is_coff() { return false }
-    // Wasm Release is a ThinLTO link of clang bitcode and Android targets compile through the NDK
-    // clang matching its sibling ld.lld; keep clang instead of host libLLVM.
-    if pt.is_wasm() || pt.is_android() { return false }
+    // Wasm Release is a ThinLTO link of clang bitcode, Android targets compile through the NDK
+    // clang matching its sibling ld.lld, and ESP-IDF needs esp-clang and its Xtensa codegen flags;
+    // keep clang instead of host libLLVM.
+    if pt.is_wasm() || pt.is_android() || pt.is_espidf() { return false }
     // `BLOOD_LTO` (thin or full) emits bitcode for the LTO link; libLLVM writes objects, so keep clang.
     if !(lto is blood.drive_core.LtoMode.Off) { return false }
     // PGO instruments or reads a profile in clang's own pipeline; libLLVM runs neither, so keep clang.
@@ -163,7 +165,7 @@ priv fn libllvm_identity_version(content: blood.Hash) -> str {
 /// builds and sharing keys with `--opt 3`), and `Test`/`Dev` keep `-O0`.
 priv fn emit_cc_digest_libllvm_resolved(cc_path: str, target: str, content: blood.Hash, resolved: ResolvedCpu, purpose: blood.drive_core.EmitPurpose, opt: Option<blood.drive_core.OptLevel>) -> CcDigestInfo needs { std.os.Libc } {
     let t = cc_target_normalized(target)
-    let flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, t, resolved, blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, blood.drive_core.LinkKind.Executable, false), opt)
+    let flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, t, resolved, blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, blood.drive_core.LinkKind.Executable, false, false), opt)
     emit_cc_digest_from_identity(
         cc_path,
         CcIdentity {
@@ -303,7 +305,9 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     }
     let resolved = cc_resolve_cpu_override_for_host(path, norm, cc_cpu_override(), host)
     let gnu2 = cc_tls_gnu2_supported_version(version)
-    let base_flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, norm, resolved, cc_lto_policy_with_raw(cc_path, path, norm, purpose, kind, knobs.lto), pgo, kind, gnu2), knobs.opt)
+    let espidf = target_info is .Some(pt) && pt.is_espidf()
+    let xtensa_literals = espidf && cc_probe_xtensa_text_section_literals(path)
+    let base_flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, norm, resolved, cc_lto_policy_with_raw(cc_path, path, norm, purpose, kind, knobs.lto), pgo, kind, gnu2, xtensa_literals), knobs.opt)
     let sysroot: Option<str> = if target_info is .Some(pt) && pt.is_android() {
         blood.drive_core.android_ndk_sysroot_for(path)
     } else {
@@ -313,7 +317,7 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     if target_info is .Some(pt) && pt.os() is compiler.TargetOsKind.MacOs {
         flags = blood.drive_core.cc_flags_with_apple_sysroot(move flags, blood.drive_core.macos_link_sdk_for(eff_cc))
     }
-    CcIdentity { version, target: norm, flags, trust }
+    CcIdentity { version, target: norm, flags, trust, xtensa_text_section_literals: xtensa_literals }
 }
 
 priv fn emit_cc_digest_clang_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
