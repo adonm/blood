@@ -349,6 +349,11 @@ priv fn parse_ir_manifest(text: str) -> Result<IrManifest, str> {
                 return .Err("MANIFEST.txt malformed native-src: entry: $line")
             }
             native_srcs.push(NativeSrc { path: cols[0].clone(), cflags: active_native_cflags.clone() })
+        } else if manifest_header_value(line, "native-lib") is .Some(val) {
+            let cols = split_ascii_ws(val)
+            if cols.len() != 1 {
+                return .Err("MANIFEST.txt malformed native-lib: entry: $line")
+            }
         } else {
             let cols = split_ascii_ws(line)
             if cols.len() != 3 || !is_shard_filename(cols[0]) || !all_digits(cols[1]) || !all_lower_hex(cols[2]) {

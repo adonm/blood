@@ -688,6 +688,9 @@ test "parse_ir_manifest applies ordered sticky native-cflags to subsequent nativ
     // Malformed native-cflags:/native-src: lines, comment lines, and duplicate single-value headers fail.
     assert parse_ir_manifest("${base}native-cflags:-O2\n$shard") is .Err(_)
     assert parse_ir_manifest("${base}# comment\n$shard") is .Err(_)
+    assert parse_ir_manifest("${base}native-lib: d3d12\n$shard") is .Ok(_)
+    assert parse_ir_manifest("${base}native-lib:\n$shard") is .Err(_)
+    assert parse_ir_manifest("${base}native-lib: a b\n$shard") is .Err(_)
     assert parse_ir_manifest("${base}native-cflags: -O2\nnative-src: only-one-col\n$shard") is .Err(_)
     assert parse_ir_manifest("${base}native-cflags: -O2\nschema: b2.seed.ir.v1\n$shard") is .Err(_)
     assert parse_ir_manifest("${base}native-cflags: -O2\nentry: other.main\n$shard") is .Err(_)
