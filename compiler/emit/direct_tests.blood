@@ -3638,6 +3638,17 @@ priv fn ed_cold_plan_units(plan: ShardPlan, table: EmitFrozenTable, fn_units: Ma
     emit_direct_cold_plan(plan, mut inp, skip_empty_glue)?.0.units
 }
 
+/// `plan` lowered cold by `emit_direct_cold_shards` (the non-retaining path) over `workers` lanes.
+priv fn ed_cold_shards_units(plan: ShardPlan, table: EmitFrozenTable, fn_units: Map<blood.query.CloseNode, DirectFnUnit>, workers: u64, skip_empty_glue: bool) -> Vec<EmittedUnit> fails { EmitFault } {
+    let inp = DirectEmitInput {
+        purpose: blood.drive_core.EmitPurpose.Dev, cc_path: "",
+        cc: CcIdentity { version: "test", target: plan.target.clone(), flags: [] },
+        objs_dir: "/bin", table: table.clone(), fn_units: fn_units.clone(), const_units: Map.new(),
+        rt_unit: ed_dummy_emitted(), entry_unit: ed_dummy_emitted(), workers,
+    }
+    emit_direct_cold_shards(plan, mut inp, skip_empty_glue)?.units
+}
+
 test "emit_direct_cold_plan assembles glue shards across workers bit-for-bit as one worker does, in plan order" {
     let target = blood.drive_core.host_target_triple()
     let table = efc_sample_table(target.clone(), false)?
@@ -3667,9 +3678,11 @@ test "emit_direct_cold_plan assembles glue shards across workers bit-for-bit as 
     for skip in [false, true] {
         let one = ed_cold_plan_units(plan, table, fn_units, 1u64, skip)?
         let wide = ed_cold_plan_units(plan, table, fn_units, 4u64, skip)?
-        assert wide.len() == one.len() && one.len() >= 7u64
+        let cold_shards = ed_cold_shards_units(plan, table, fn_units, 1u64, skip)?
+        assert wide.len() == one.len() && cold_shards.len() == one.len() && one.len() >= 7u64
         for i in 0..one.len() {
             assert one[i].name == wide[i].name && one[i].ir == wide[i].ir && one[i].bytes_hex == wide[i].bytes_hex
+            assert cold_shards[i].name == one[i].name && cold_shards[i].ir == one[i].ir && cold_shards[i].bytes_hex == one[i].bytes_hex
         }
         if !skip {
             assert one.len() == plan.shards.len()
